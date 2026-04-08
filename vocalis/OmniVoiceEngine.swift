@@ -1,0 +1,677 @@
+//
+//  OmniVoiceEngine.swift
+//  vocalis
+//
+//  OmniVoice speech engine — local FastAPI server (omnivoice/server.py).
+//
+
+import Foundation
+import AVFoundation
+import Darwin
+
+enum OmniVoiceMode: String, CaseIterable, Identifiable {
+    case auto
+    case design
+    case clone
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .auto: return "Auto"
+        case .design: return "Voice design"
+        case .clone: return "Voice clone"
+        }
+    }
+}
+
+/// OmniVoice engine: starts `uv run omnivoice/server.py` and streams PCM from `/synthesize`.
+final class OmniVoiceEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
+
+    // MARK: - Configuration
+
+    var mode: OmniVoiceMode = .clone
+
+    /// For clone mode: basename of `omnivoice/voices/<id>.wav` (+ optional `.txt`).
+    var voiceId: String = "alice"
+
+    /// Voice design instruction (e.g. `female, british accent`). Used when `mode == .design`.
+    var instruct: String = ""
+
+    /// Overrides transcript file for clone mode when non-empty.
+    var referenceText: String = ""
+
+    /// When non-empty, overrides NLLanguage-detected code passed into `speak`.
+    var languageOverride: String = ""
+
+    var speed: Float = 1.0
+
+    /// 0 = omit `num_step` (model default).
+    var numStep: Int = 12
+
+    /// PyTorch device passed to the server: `"cpu"` (stable) or `"mps"` (faster but may crash on some setups).
+    var backendDevice: String = "cpu"
+
+    /// With MPS, pass `--mps-fp16` for faster float16 (may crash); default server behavior is float32 on MPS.
+    var mpsUseFloat16: Bool = false
+
+    // MARK: - SpeechEngine
+
+    private(set) var isSpeaking: Bool = false
+
+    func speak(text: String, language: String?) {
+        stop()
+
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            self.isSpeaking = true
+            self.shouldInterruptNextBuffer = true
+            self.sessionId = UUID()
+            self.pendingBuffers = 0
+            self.pcmRemainder.removeAll(keepingCapacity: true)
+        }
+
+        serverQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                try self.ensureServerRunning()
+                let chunks = self.splitIntoChunks(text)
+                self.chunkQueue = chunks
+                self.activeRequestCount = 0
+                let override = self.languageOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !override.isEmpty {
+                    self.chunkSynthesisLanguage = override
+                } else if let lang = language, !lang.isEmpty {
+                    self.chunkSynthesisLanguage = lang
+                } else {
+                    self.chunkSynthesisLanguage = nil
+                }
+                print("[OmniVoice] Split text into \(chunks.count) chunks")
+                self.processNextChunk()
+            } catch {
+                print("[OmniVoice] Failed to start server: \(error.localizedDescription)")
+                self.audioQueue.async {
+                    self.isSpeaking = false
+                }
+            }
+        }
+    }
+
+    func stop() {
+        serverQueue.async { [weak self] in
+            self?.chunkQueue.removeAll()
+            self?.activeRequestCount = 0
+        }
+
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            self.sessionId = UUID()
+            self.playerNode?.stop()
+            self.audioEngine?.stop()
+            self.audioEngine?.reset()
+            self.isSpeaking = false
+            self.pendingBuffers = 0
+            self.pcmRemainder.removeAll(keepingCapacity: true)
+        }
+
+        networkQueue.async { [weak self] in
+            guard let self else { return }
+            for task in self.currentTasks {
+                task.cancel()
+            }
+            self.currentTasks.removeAll()
+        }
+    }
+
+    /// Stops the child server so the next `speak` picks up a new `--device` (e.g. after toggling MPS in Settings).
+    func discardRunningServer() {
+        serverQueue.async { [weak self] in
+            self?.stopServer()
+        }
+    }
+
+    // MARK: - Private
+
+    private let serverQueue = DispatchQueue(label: "vocalis.omnivoice.server")
+    private let networkQueue = DispatchQueue(label: "vocalis.omnivoice.network")
+    private let audioQueue = DispatchQueue(label: "vocalis.omnivoice.audio")
+
+    private var serverProcess: Process?
+    private var serverPort: Int = 5055
+
+    private lazy var urlSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 600
+        config.timeoutIntervalForResource = 900
+        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }()
+
+    private var audioEngine: AVAudioEngine?
+    private var playerNode: AVAudioPlayerNode?
+    private var sampleRate: Double = 24_000
+
+    private var pcmRemainder = Data()
+    private var shouldInterruptNextBuffer = false
+
+    private var sessionId = UUID()
+    private var pendingBuffers = 0
+
+    private var chunkQueue: [String] = []
+    private var activeRequestCount = 0
+    private let maxConcurrentRequests = 1
+    private var currentTasks: [URLSessionDataTask] = []
+
+    /// Language hint for all chunks in the current `speak` session (BCP-47 or OmniVoice-supported name).
+    private var chunkSynthesisLanguage: String?
+
+    override init() {
+        super.init()
+        setupAudio(sampleRate: 24_000)
+    }
+
+    deinit {
+        stopServer()
+    }
+
+    private var serverURL: URL {
+        URL(string: "http://127.0.0.1:\(serverPort)")!
+    }
+
+    private func ensureServerRunning() throws {
+        if let process = serverProcess, process.isRunning, isServerHealthy() {
+            return
+        }
+
+        stopServer()
+
+        guard let scriptPath = locateServerScript() else {
+            throw OmniVoiceError.scriptNotFound
+        }
+
+        serverPort = findFreePort(startingAt: 5055) ?? 5055
+
+        let deviceArg = (backendDevice == "mps") ? "mps" : "cpu"
+
+        var args: [String] = [
+            "--host", "127.0.0.1",
+            "--port", String(serverPort),
+            "--device", deviceArg
+        ]
+        if deviceArg == "mps", mpsUseFloat16 {
+            args.append("--mps-fp16")
+        }
+
+        let process = Process()
+        if let uvPath = locateExecutable(named: "uv") {
+            process.executableURL = URL(fileURLWithPath: uvPath)
+            process.arguments = ["run", scriptPath] + args
+        } else if let pythonPath = locateExecutable(named: "python3") {
+            process.executableURL = URL(fileURLWithPath: pythonPath)
+            process.arguments = [scriptPath] + args
+        } else {
+            throw OmniVoiceError.pythonNotFound
+        }
+
+        let scriptURL = URL(fileURLWithPath: scriptPath)
+        process.currentDirectoryURL = scriptURL.deletingLastPathComponent()
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+
+        outPipe.fileHandleForReading.readabilityHandler = { handle in
+            if let line = String(data: handle.availableData, encoding: .utf8), !line.isEmpty {
+                print("[OmniVoice Server] \(line.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
+        }
+        errPipe.fileHandleForReading.readabilityHandler = { handle in
+            if let line = String(data: handle.availableData, encoding: .utf8), !line.isEmpty {
+                print("[OmniVoice Server] \(line.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
+        }
+
+        try process.run()
+        serverProcess = process
+
+        print("[OmniVoice] Starting server on port \(serverPort)...")
+
+        let healthy = waitForServerHealthy(timeout: 600.0)
+        if !healthy {
+            stopServer()
+            throw OmniVoiceError.serverStartFailed
+        }
+
+        print("[OmniVoice] Server is ready!")
+    }
+
+    private func stopServer() {
+        if let process = serverProcess, process.isRunning {
+            process.terminate()
+            print("[OmniVoice] Server stopped")
+        }
+        serverProcess = nil
+    }
+
+    private func isServerHealthy() -> Bool {
+        let url = serverURL.appendingPathComponent("health")
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 5.0
+
+        let semaphore = DispatchSemaphore(value: 0)
+        var isHealthy = false
+
+        let task = URLSession.shared.dataTask(with: request) { _, response, _ in
+            if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+                isHealthy = true
+            }
+            semaphore.signal()
+        }
+        task.resume()
+        _ = semaphore.wait(timeout: .now() + 5.0)
+        return isHealthy
+    }
+
+    private func waitForServerHealthy(timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+
+        while Date() < deadline {
+            if let process = serverProcess, !process.isRunning {
+                return false
+            }
+            if isServerHealthy() {
+                return true
+            }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+        return false
+    }
+
+    private func locateServerScript() -> String? {
+        if let bundlePath = Bundle.main.path(forResource: "server", ofType: "py", inDirectory: "omnivoice") {
+            return bundlePath
+        }
+
+        let projectPaths = [
+            Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("omnivoice/server.py").path,
+            FileManager.default.currentDirectoryPath + "/omnivoice/server.py",
+            NSHomeDirectory() + "/Documents/Code/vocalis/omnivoice/server.py"
+        ]
+
+        for path in projectPaths where FileManager.default.fileExists(atPath: path) {
+            return path
+        }
+        return nil
+    }
+
+    private func locateExecutable(named name: String) -> String? {
+        let paths = [
+            "/opt/homebrew/bin/\(name)",
+            "/usr/local/bin/\(name)",
+            "/usr/bin/\(name)",
+            NSHomeDirectory() + "/.local/bin/\(name)",
+            NSHomeDirectory() + "/.cargo/bin/\(name)"
+        ]
+
+        for path in paths where FileManager.default.isExecutableFile(atPath: path) {
+            return path
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/which")
+        process.arguments = [name]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+
+        do {
+            try process.run()
+            process.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            if let path = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !path.isEmpty {
+                return path
+            }
+        } catch {}
+
+        return nil
+    }
+
+    private func findFreePort(startingAt start: Int) -> Int? {
+        for port in start..<(start + 100) where isPortFree(port) {
+            return port
+        }
+        return nil
+    }
+
+    private func isPortFree(_ port: Int) -> Bool {
+        let sock = socket(AF_INET, SOCK_STREAM, 0)
+        guard sock >= 0 else { return false }
+        defer { close(sock) }
+
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(UInt16(port)).bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        var yes: Int32 = 1
+        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout.size(ofValue: yes)))
+
+        let result = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { ptr in
+                Darwin.bind(sock, ptr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+
+        return result == 0
+    }
+
+    private func splitIntoChunks(_ text: String) -> [String] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        var sentences = [String]()
+        trimmed.enumerateSubstrings(in: trimmed.startIndex..., options: [.bySentences, .localized]) { substring, _, _, _ in
+            if let s = substring?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                sentences.append(s)
+            }
+        }
+        if sentences.isEmpty {
+            sentences = [trimmed]
+        }
+
+        let maxCharsPerChunk = 280
+        var chunks = [String]()
+        var current = ""
+
+        for sentence in sentences {
+            if current.isEmpty {
+                current = sentence
+                continue
+            }
+            if current.count + 1 + sentence.count <= maxCharsPerChunk {
+                current += " " + sentence
+            } else {
+                chunks.append(current)
+                current = sentence
+            }
+        }
+        if !current.isEmpty {
+            chunks.append(current)
+        }
+
+        return chunks
+    }
+
+    private func processNextChunk() {
+        guard !chunkQueue.isEmpty else {
+            if activeRequestCount == 0 {
+                finishSpeaking(session: sessionId)
+            }
+            return
+        }
+
+        let next = chunkQueue.removeFirst()
+        activeRequestCount += 1
+        synthesize(text: next)
+    }
+
+    private func synthesize(text: String) {
+        let mySession = sessionId
+
+        guard let url = URL(string: "/synthesize", relativeTo: serverURL) else {
+            print("[OmniVoice] Invalid server URL")
+            finishSpeaking(session: mySession)
+            return
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        var payload: [String: Any] = [
+            "text": text,
+            "mode": mode.rawValue,
+            "voice": voiceId,
+            "speed": Double(speed)
+        ]
+
+        let trimmedInstruct = instruct.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedInstruct.isEmpty {
+            payload["instruct"] = trimmedInstruct
+        }
+
+        let trimmedRef = referenceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedRef.isEmpty {
+            payload["reference_text"] = trimmedRef
+        }
+
+        if let lang = chunkSynthesisLanguage, !lang.isEmpty {
+            payload["language"] = lang
+        }
+
+        if numStep > 0 {
+            payload["num_step"] = numStep
+        }
+
+        do {
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        } catch {
+            print("[OmniVoice] Failed to encode request: \(error)")
+            finishSpeaking(session: mySession)
+            return
+        }
+
+        let task = urlSession.dataTask(with: request)
+        networkQueue.async { [weak self] in
+            self?.currentTasks.append(task)
+            task.resume()
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            return
+        }
+
+        if !(200..<300).contains(http.statusCode) {
+            print("[OmniVoice] Server returned status code: \(http.statusCode)")
+            completionHandler(.cancel)
+            return
+        }
+
+        if let srStr = http.value(forHTTPHeaderField: "X-Sample-Rate"),
+           let sr = Double(srStr), sr > 1000 {
+            audioQueue.sync { [weak self] in
+                self?.setupAudio(sampleRate: sr)
+            }
+        }
+
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !data.isEmpty else { return }
+
+        networkQueue.async { [weak self] in
+            guard let self else { return }
+            self.handlePCMData(data)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let mySession = sessionId
+
+        networkQueue.async { [weak self] in
+            guard let self else { return }
+            self.currentTasks.removeAll { $0.taskIdentifier == task.taskIdentifier }
+        }
+
+        if let error = error {
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+                // Expected for stop() or failed chunks.
+            } else {
+                print("[OmniVoice] Request failed: \(error)")
+            }
+        }
+
+        networkQueue.async { [weak self] in
+            guard let self else { return }
+            if !self.pcmRemainder.isEmpty {
+                let remaining = self.pcmRemainder
+                self.pcmRemainder.removeAll()
+                self.handlePCMData(remaining)
+            }
+        }
+
+        serverQueue.async { [weak self] in
+            guard let self else { return }
+            if mySession == self.sessionId {
+                self.activeRequestCount = max(0, self.activeRequestCount - 1)
+                if self.activeRequestCount < self.maxConcurrentRequests {
+                    self.processNextChunk()
+                }
+            }
+        }
+    }
+
+    private func handlePCMData(_ data: Data) {
+        pcmRemainder.append(data)
+
+        let fullBytes = (pcmRemainder.count / 2) * 2
+        guard fullBytes > 0 else { return }
+
+        let chunk = pcmRemainder.prefix(fullBytes)
+        pcmRemainder.removeFirst(fullBytes)
+
+        audioQueue.sync { [weak self] in
+            self?.playPCM(chunk)
+        }
+    }
+
+    private func setupAudio(sampleRate: Double) {
+        // Each chunk gets its own HTTP response with X-Sample-Rate. Rebuilding the engine here
+        // would stop playback and drop queued buffers while earlier chunks are still playing.
+        if audioEngine != nil, playerNode != nil, abs(sampleRate - self.sampleRate) < 0.5 {
+            return
+        }
+
+        self.sampleRate = sampleRate
+
+        audioEngine?.stop()
+        audioEngine = AVAudioEngine()
+        playerNode = AVAudioPlayerNode()
+
+        guard let audioEngine, let playerNode else { return }
+
+        audioEngine.attach(playerNode)
+
+        let format = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: sampleRate,
+            channels: 1,
+            interleaved: false
+        )
+
+        audioEngine.connect(playerNode, to: audioEngine.mainMixerNode, format: format)
+    }
+
+    private func ensureEngineRunning() {
+        guard let audioEngine else { return }
+        if !audioEngine.isRunning {
+            do {
+                try audioEngine.start()
+            } catch {
+                print("[OmniVoice] Failed to start audio engine: \(error)")
+            }
+        }
+    }
+
+    private func playPCM(_ pcmBytes: Data) {
+        guard let playerNode, audioEngine != nil else { return }
+        let mySession = sessionId
+
+        ensureEngineRunning()
+
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: sampleRate,
+            channels: 1,
+            interleaved: false
+        ) else { return }
+
+        let frameCount = pcmBytes.count / 2
+        guard frameCount > 0 else { return }
+
+        guard let buffer = AVAudioPCMBuffer(
+            pcmFormat: format,
+            frameCapacity: AVAudioFrameCount(frameCount)
+        ) else { return }
+
+        buffer.frameLength = AVAudioFrameCount(frameCount)
+
+        guard let channels = buffer.int16ChannelData else { return }
+
+        pcmBytes.withUnsafeBytes { srcRaw in
+            guard let srcBase = srcRaw.baseAddress else { return }
+            memcpy(channels[0], srcBase, pcmBytes.count)
+        }
+
+        let options: AVAudioPlayerNodeBufferOptions = shouldInterruptNextBuffer ? .interrupts : []
+        shouldInterruptNextBuffer = false
+        pendingBuffers += 1
+
+        playerNode.scheduleBuffer(buffer, at: nil, options: options) { [weak self] in
+            self?.audioQueue.async {
+                guard let self else { return }
+                guard mySession == self.sessionId else { return }
+                if self.pendingBuffers > 0 {
+                    self.pendingBuffers -= 1
+                }
+            }
+        }
+
+        if !playerNode.isPlaying {
+            playerNode.play()
+        }
+    }
+
+    private func finishSpeaking(session: UUID) {
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            guard session == self.sessionId else { return }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self else { return }
+                self.audioQueue.async {
+                    guard session == self.sessionId else { return }
+                    if self.pendingBuffers == 0 {
+                        self.playerNode?.stop()
+                        self.audioEngine?.stop()
+                        self.audioEngine?.reset()
+                        self.isSpeaking = false
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum OmniVoiceError: LocalizedError {
+    case scriptNotFound
+    case pythonNotFound
+    case serverStartFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .scriptNotFound:
+            return "OmniVoice server script not found. Ensure omnivoice/server.py exists and run `uv sync` in omnivoice/."
+        case .pythonNotFound:
+            return "Python not found. Install Python 3.11+ and uv (brew install uv)."
+        case .serverStartFailed:
+            return "Failed to start OmniVoice server (first load can take several minutes while the model downloads)."
+        }
+    }
+}

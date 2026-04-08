@@ -1,0 +1,15 @@
+[project]
+name = "vocalis-omnivoice"
+version = "0.1.0"
+description = "OmniVoice FastAPI server for Vocalis"
+requires-python = ">=3.11"
+dependencies = [
+    "omnivoice>=0.1.3",
+    "soundfile>=0.13.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "numpy>=2.0.0",
+]
+
+[tool.uv]
+package = false

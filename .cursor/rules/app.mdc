@@ -1,0 +1,30 @@
+---
+alwaysApply: true
+---
+
+Vocalis is a macOS status bar application that allows you to speak selected text using the system's text-to-speech engine or a local OmniVoice server.
+
+The application is written in Swift and uses the SwiftUI framework.
+
+## Project Structure
+
+The project is organized into the following files:
+
+- `App.swift`: The main entry point for the application.
+- `SpeechManager.swift`: The manager for the speech engine.
+- `TextCaptureManager.swift`: The manager for capturing the selected text.
+
+## Engines
+
+Vocalis supports two TTS engines:
+
+- `Native`: The system's text-to-speech engine (`AVSpeechSynthesizer`).
+- `OmniVoice`: A local TTS engine using [k2-fsa/OmniVoice](https://github.com/k2-fsa/OmniVoice), driven by a FastAPI server in `omnivoice/server.py` (started via `uv run` from the app). **CPU is the supported path**; PyTorch MPS is experimental and often crashes during synthesis on Apple Silicon.
+
+## Text Capture
+
+Vocalis captures the selected text using the system's accessibility API (with clipboard fallback when needed).
+
+## Settings
+
+Vocalis has a settings window that allows you to configure the TTS engine and the text capture method.
