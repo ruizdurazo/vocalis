@@ -179,6 +179,7 @@ struct PronunciationSettingsView: View {
             }) {
                 Label("Add Rule", systemImage: "plus")
             }
+            .buttonStyle(.glass)
         }
         .sheet(isPresented: $showingAddDialog) {
             PronunciationEditView(
@@ -249,9 +250,11 @@ struct PronunciationEditView: View {
             
             HStack {
                 Button("Cancel", action: onCancel)
+                    .buttonStyle(.glass)
                     .keyboardShortcut(.escape)
                 Spacer()
                 Button("Save", action: onSave)
+                    .buttonStyle(.glassProminent)
                     .keyboardShortcut(.return)
                     .disabled(original.isEmpty || replacement.isEmpty)
             }

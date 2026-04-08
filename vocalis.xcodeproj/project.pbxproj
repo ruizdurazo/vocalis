@@ -366,10 +366,10 @@
 /* Begin XCRemoteSwiftPackageReference section */
 		10B47B022EEA26F30080339F /* XCRemoteSwiftPackageReference "KeyboardShortcuts" */ = {
 			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/sindresorhus/KeyboardShortcuts";
+			repositoryURL = "https://github.com/sindresorhus/KeyboardShortcuts.git";
 			requirement = {
-				kind = upToNextMajorVersion;
-				minimumVersion = 2.4.0;
+				kind = exactVersion;
+				version = 2.4.0;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */
