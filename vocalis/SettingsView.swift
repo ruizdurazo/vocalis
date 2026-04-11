@@ -4,10 +4,34 @@ import AVFoundation
 
 struct SettingsView: View {
     @ObservedObject var speechManager: SpeechManager
-    
+    @ObservedObject var launchAtLogin: LaunchAtLoginManager
+
     var body: some View {
         Form {
             Section("General") {
+                Toggle("Open at Login", isOn: Binding(
+                    get: { launchAtLogin.isLaunchAtLoginOn },
+                    set: { launchAtLogin.setLaunchAtLogin($0) }
+                ))
+
+                if launchAtLogin.needsUserApproval {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Turn on Vocalis under Login Items to finish enabling Open at Login.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("Open Login Items Settings…") {
+                            launchAtLogin.openLoginItemsSettings()
+                        }
+                    }
+                }
+
+                if let message = launchAtLogin.lastErrorMessage {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
                 LabeledContent("Speak Selected Text") {
                     KeyboardShortcuts.Recorder(for: .speakSelectedText)
                 }
@@ -87,6 +111,9 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear {
+            launchAtLogin.refreshStatus()
+        }
     }
     
     private func qualityLabel(for voice: AVSpeechSynthesisVoice) -> String {

@@ -32,7 +32,10 @@ struct vocalisApp: App {
         .menuBarExtraStyle(.menu)
 
         Settings {
-            SettingsView(speechManager: appDelegate.speechManager)
+            SettingsView(
+                speechManager: appDelegate.speechManager,
+                launchAtLogin: appDelegate.launchAtLogin
+            )
                 .frame(minWidth: 480, minHeight: 420)
         }
         .defaultSize(width: 560, height: 600)
@@ -47,6 +50,7 @@ extension KeyboardShortcuts.Name {
 class AppDelegate: NSObject, NSApplicationDelegate {
     var speechManager = SpeechManager()
     var textCaptureManager = TextCaptureManager()
+    let launchAtLogin = LaunchAtLoginManager()
     
     // KeyboardShortcuts callbacks can fire more than once depending on key-up ordering.
     // Debounce to avoid interrupting speech via a rapid second call.

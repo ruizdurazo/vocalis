@@ -28,3 +28,7 @@ Vocalis captures the selected text using the system's accessibility API (with cl
 ## Settings
 
 Vocalis has a settings window that allows you to configure the TTS engine and the text capture method.
+
+## Rules
+
+- Never commit code using git commit by yourself.
