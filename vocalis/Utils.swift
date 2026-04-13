@@ -14,6 +14,14 @@ struct Utils {
         return s.replacingOccurrences(of: "\n", with: pause)
     }
 
+    /// Strips `*` (emphasis / bullets) and replaces `_` (emphasis / identifiers) with a space
+    /// so Markdown is not spoken literally by OmniVoice. Use only on the OmniVoice path, before `sanitizeForSpeech`.
+    static func omniVoiceNormalizeMarkdownForSpeech(_ text: String) -> String {
+        var s = text.replacingOccurrences(of: "*", with: "")
+        s = s.replacingOccurrences(of: "_", with: " ")
+        return s
+    }
+
     /// Sanitize captured text into plain speech-friendly content.
     ///
     /// This removes HTML-like tags (e.g. `<aside>`) that can disrupt native TTS,

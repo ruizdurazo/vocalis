@@ -23,6 +23,11 @@ SAMPLE_RATE = 24_000
 VOICES_DIR = Path(__file__).resolve().parent / "voices"
 DEFAULT_VOICE_ID = "default"
 
+# Long-form splitting passed to `model.generate` (defaults upstream: 15s / 30s).
+# See: https://github.com/k2-fsa/OmniVoice/blob/master/docs/generation-parameters.md
+AUDIO_CHUNK_DURATION_SECONDS = 10.0
+AUDIO_CHUNK_THRESHOLD_SECONDS = 10.0
+
 tts_model = None
 
 
@@ -135,7 +140,10 @@ def synthesize(body: SynthesizeBody):
         raise HTTPException(status_code=400, detail="No text provided")
 
     lang = body.language.strip() or None
-    gen_kwargs: dict = {}
+    gen_kwargs: dict = {
+        "audio_chunk_duration": AUDIO_CHUNK_DURATION_SECONDS,
+        "audio_chunk_threshold": AUDIO_CHUNK_THRESHOLD_SECONDS,
+    }
     if body.num_step is not None:
         gen_kwargs["num_step"] = body.num_step
 

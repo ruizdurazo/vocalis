@@ -5,6 +5,7 @@ import AVFoundation
 class SpeechManager: ObservableObject {
     private static let nativePreferredVoicesByLanguageDefaultsKey = "nativePreferredVoicesByLanguage"
     private static let speechRateDefaultsKey = "speechRate"
+    private static let omniVoiceNumStepDefaultsKey = "omniVoiceNumStep"
 
     @Published var currentEngineType: TTSEngineType = .native {
         didSet {
@@ -39,6 +40,19 @@ class SpeechManager: ObservableObject {
             nativeEngine.speechRate = nativeRate
             omniVoiceEngine.speed = speechRate
             UserDefaults.standard.set(speechRate, forKey: Self.speechRateDefaultsKey)
+        }
+    }
+
+    /// Diffusion `num_step` for OmniVoice; must be one of `OmniVoiceDiffusionStepsPreset`.
+    @Published var omniVoiceNumStep: Int = OmniVoiceDiffusionStepsPreset.low.rawValue {
+        didSet {
+            let normalized = OmniVoiceDiffusionStepsPreset.normalizedStepCount(omniVoiceNumStep)
+            if normalized != omniVoiceNumStep {
+                omniVoiceNumStep = normalized
+                return
+            }
+            omniVoiceEngine.numStep = normalized
+            UserDefaults.standard.set(normalized, forKey: Self.omniVoiceNumStepDefaultsKey)
         }
     }
 
@@ -77,6 +91,14 @@ class SpeechManager: ObservableObject {
         nativeEngine.preferredVoiceIdentifierByLanguageCode = preferredNativeVoiceIdentifierByLanguageCode
 
         omniVoiceEngine.speed = speechRate
+
+        if let stored = UserDefaults.standard.object(forKey: Self.omniVoiceNumStepDefaultsKey) as? Int {
+            omniVoiceNumStep = OmniVoiceDiffusionStepsPreset.normalizedStepCount(stored)
+        } else {
+            omniVoiceNumStep = OmniVoiceDiffusionStepsPreset.low.rawValue
+        }
+        omniVoiceEngine.numStep = omniVoiceNumStep
+        UserDefaults.standard.set(omniVoiceNumStep, forKey: Self.omniVoiceNumStepDefaultsKey)
 
         if !TTSEngineType.enabledCases.contains(currentEngineType) {
             currentEngineType = .native
@@ -120,6 +142,7 @@ class SpeechManager: ObservableObject {
             engine = nativeEngine
         case .omnivoice:
             engine = omniVoiceEngine
+            omniVoiceEngine.speed = speechRate
         }
     }
 
@@ -129,13 +152,18 @@ class SpeechManager: ObservableObject {
 
         let beforeSanitize =
             currentEngineType == .omnivoice
-            ? Utils.omniVoicePauseMarkersForNewlines(trimmed)
+            ? Utils.omniVoiceNormalizeMarkdownForSpeech(
+                Utils.omniVoicePauseMarkersForNewlines(trimmed)
+            )
             : trimmed
         let sanitized = Utils.sanitizeForSpeech(beforeSanitize)
         guard !sanitized.isEmpty else { return }
 
         let processedText = pronunciationManager.process(text: sanitized)
         let detectedLanguage = Utils.detectLanguage(text: processedText)
+        if currentEngineType == .omnivoice {
+            omniVoiceEngine.speed = speechRate
+        }
         engine.speak(text: processedText, language: detectedLanguage)
     }
 

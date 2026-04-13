@@ -103,6 +103,18 @@ struct SettingsView: View {
                         }
                         .padding(8)
                     }
+                } else if speechManager.currentEngineType == .omnivoice {
+                    GroupBox("OmniVoice") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Picker("Diffusion steps", selection: $speechManager.omniVoiceNumStep) {
+                                ForEach(OmniVoiceDiffusionStepsPreset.allCases) { preset in
+                                    Text(preset.menuTitle).tag(preset.rawValue)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                        }
+                        .padding(8)
+                    }
                 }
             }
             

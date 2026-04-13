@@ -25,6 +25,34 @@ enum OmniVoiceMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// Presets for `num_step` in `/synthesize` (quality vs. speed).
+enum OmniVoiceDiffusionStepsPreset: Int, CaseIterable, Identifiable {
+    case veryLow = 8
+    case low = 16
+    case medium = 24
+    case high = 32
+    case ultraHigh = 64
+
+    var id: Int { rawValue }
+
+    var menuTitle: String {
+        switch self {
+        case .veryLow: return "8 — Very low"
+        case .low: return "16 — Low"
+        case .medium: return "24 — Medium"
+        case .high: return "32 — High"
+        case .ultraHigh: return "64 — Ultra high"
+        }
+    }
+
+    /// Maps legacy or unknown stored values to the closest allowed step count.
+    static func normalizedStepCount(_ steps: Int) -> Int {
+        if OmniVoiceDiffusionStepsPreset(rawValue: steps) != nil { return steps }
+        let values = OmniVoiceDiffusionStepsPreset.allCases.map(\.rawValue)
+        return values.min(by: { abs($0 - steps) < abs($1 - steps) }) ?? Self.low.rawValue
+    }
+}
+
 /// OmniVoice engine: starts `uv run omnivoice/server.py` and streams PCM from `/synthesize`.
 final class OmniVoiceEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
 
@@ -44,10 +72,11 @@ final class OmniVoiceEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
     /// When non-empty, overrides NLLanguage-detected code passed into `speak`.
     var languageOverride: String = ""
 
+    /// OmniVoice `speed` passed to `/synthesize`. Kept in sync with `SpeechManager.speechRate` (Settings → Speech Speed).
     var speed: Float = 1.0
 
     /// 0 = omit `num_step` (model default).
-    var numStep: Int = 12
+    var numStep: Int = OmniVoiceDiffusionStepsPreset.low.rawValue
 
     /// PyTorch device passed to the server: `"cpu"` (stable) or `"mps"` (faster but may crash on some setups).
     var backendDevice: String = "cpu"
