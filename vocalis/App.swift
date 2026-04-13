@@ -5,29 +5,53 @@ import AVFoundation
 import Accessibility
 import KeyboardShortcuts // Add via Swift Package Manager: https://github.com/sindresorhus/KeyboardShortcuts
 
+/// With `LSUIElement`, windows do not come forward unless the app is explicitly activated.
+enum VocalisForegroundActivation {
+    static func activateAndOrderKeyWindowFront() {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async {
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            NSApplication.shared.keyWindow?.makeKeyAndOrderFront(nil)
+        }
+    }
+}
+
+private struct VocalisMenuBarExtraContent: View {
+    @Environment(\.openSettings) private var openSettings
+    let appDelegate: AppDelegate
+
+    var body: some View {
+        Button {
+            appDelegate.speakSelectedText()
+        } label: {
+            Label("Speak Selected Text", systemImage: "play.fill")
+        }
+        .globalKeyboardShortcut(.speakSelectedText)
+
+        Button {
+            openSettings()
+            VocalisForegroundActivation.activateAndOrderKeyWindowFront()
+        } label: {
+            Label("Settings…", systemImage: "gearshape")
+        }
+        .keyboardShortcut(",", modifiers: .command)
+
+        Divider()
+
+        Button("Quit") {
+            NSApplication.shared.terminate(nil)
+        }
+        .keyboardShortcut("q", modifiers: .command)
+    }
+}
+
 @main
 struct vocalisApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     
     var body: some Scene {
         MenuBarExtra("V") {
-            Button {
-                appDelegate.speakSelectedText()
-            } label: {
-                Label("Speak Selected Text", systemImage: "play.fill")
-            }
-            .globalKeyboardShortcut(.speakSelectedText)
-
-            SettingsLink {
-                Label("Settings…", systemImage: "gearshape")
-            }
-
-            Divider()
-
-            Button("Quit") {
-                NSApplication.shared.terminate(nil)
-            }
-            .keyboardShortcut("q", modifiers: .command)
+            VocalisMenuBarExtraContent(appDelegate: appDelegate)
         }
         .menuBarExtraStyle(.menu)
 

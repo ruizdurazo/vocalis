@@ -4,6 +4,16 @@ import NaturalLanguage
 import AppKit
 
 struct Utils {
+    /// Replaces line breaks with an ellipsis and space so OmniVoice gets a prosodic break
+    /// after `sanitizeForSpeech` (which would otherwise collapse newlines into a single space).
+    /// Use only on the OmniVoice path, before `sanitizeForSpeech`.
+    static func omniVoicePauseMarkersForNewlines(_ text: String) -> String {
+        var s = text.replacingOccurrences(of: "\r\n", with: "\n")
+        s = s.replacingOccurrences(of: "\r", with: "\n")
+        let pause = "\u{2026} "
+        return s.replacingOccurrences(of: "\n", with: pause)
+    }
+
     /// Sanitize captured text into plain speech-friendly content.
     ///
     /// This removes HTML-like tags (e.g. `<aside>`) that can disrupt native TTS,

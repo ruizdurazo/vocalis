@@ -113,6 +113,7 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .onAppear {
             launchAtLogin.refreshStatus()
+            VocalisForegroundActivation.activateAndOrderKeyWindowFront()
         }
     }
     

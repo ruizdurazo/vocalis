@@ -127,7 +127,11 @@ class SpeechManager: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        let sanitized = Utils.sanitizeForSpeech(trimmed)
+        let beforeSanitize =
+            currentEngineType == .omnivoice
+            ? Utils.omniVoicePauseMarkersForNewlines(trimmed)
+            : trimmed
+        let sanitized = Utils.sanitizeForSpeech(beforeSanitize)
         guard !sanitized.isEmpty else { return }
 
         let processedText = pronunciationManager.process(text: sanitized)
