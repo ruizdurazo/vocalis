@@ -2,13 +2,14 @@
 
 Vocalis is a macOS menu bar app that reads aloud the text you have selected. 
 
-You can use the built-in **macOS** voice or a local **[OmniVoice](https://github.com/k2-fsa/OmniVoice)** server (PyTorch) that the app can start for you.
+You can use the built-in **macOS** voice, a local **[OmniVoice](https://github.com/k2-fsa/OmniVoice)** server (PyTorch), or a local **[Supertonic 3](https://huggingface.co/Supertone/supertonic-3)** server (ONNX via the official [`supertonic serve`](https://supertone-inc.github.io/supertonic-py/cli/serve/) CLI) that the app can start for you.
 
 ## Requirements
 
 - **macOS** with Xcode (open `vocalis.xcodeproj` and run the **vocalis** target).
 - **Accessibility** permission so the app can read the focused control’s selection (and, when needed, drive copy). On first launch, macOS should prompt you; you can also enable **Vocalis** under **System Settings → Privacy & Security → Accessibility**.
 - **OmniVoice (optional):** Python **3.11+** and **[uv](https://github.com/astral-sh/uv)** are recommended. The first time the model loads, downloads can take a long time.
+- **Supertonic 3 (optional):** Same Python **3.11+** and **uv**; run `uv sync` in `supertonic/`. The first run downloads ONNX weights from Hugging Face (can take several minutes).
 
 ### Swift dependency
 
@@ -31,6 +32,19 @@ The app depends on **[KeyboardShortcuts](https://github.com/sindresorhus/Keyboar
 3. In **Settings → Speech Engine**, choose **OmniVoice (Local)**. When you speak text, the app runs `uv run` on `**omnivoice/server.py`** (or `python3` if `uv` is missing), picks a free port starting at **5055**, waits for `**/health`**, then streams PCM from `**/synthesize**` and plays it with **AVAudioEngine**.
 
 If the server script cannot be found, ensure you run the app from a layout where `**omnivoice/server.py`** exists (typical dev tree next to the Xcode project), or bundle/copy the server as your distribution workflow requires.
+
+### Using Supertonic 3
+
+1. In a terminal, from the repo root:
+   ```bash
+   cd supertonic
+   uv sync
+   ```
+2. In **Settings → Speech Engine**, choose **Supertonic 3 (Local)**. When you speak text, the app runs `**uv run supertonic serve**` from the `**supertonic/`** directory (or `.venv/bin/supertonic` / a `supertonic` on `PATH` if `uv` is missing), binds a free port starting at **6060**, waits until **`GET /v1/health`** returns **200**, then calls **`POST /v1/tts`** for each text chunk. Responses are **WAV (PCM16)** at the model sample rate (typically **44.1 kHz**); Vocalis decodes them and plays with **AVAudioEngine**.
+
+If the `supertonic` project cannot be found, run the app from a dev tree where `**supertonic/pyproject.toml`** sits next to the Xcode project (same resolution rules as OmniVoice), or adjust your distribution bundle to include that folder.
+
+> **Note:** `Utils.sanitizeForSpeech` strips angle-bracket markup (including HTML). If you rely on Supertonic **expression tags** (e.g. `<laugh>`), they may be removed before synthesis unless you adjust the pipeline later.
 
 #### OmniVoice on Apple Silicon (CPU vs MPS)
 
@@ -61,9 +75,10 @@ If there is **no selection**, triggering **Speak** again **stops** playback when
 `**SpeechManager`** runs a short pipeline before any engine speaks:
 
 1. **Trim** whitespace.
-2. **Sanitize** with `**Utils.sanitizeForSpeech`** (strip HTML-like tags and comments, decode common entities, normalize whitespace) so pasted markup does not get read aloud literally.
-3. **Pronunciation** substitutions from `**PronunciationManager`**.
-4. **Language hint** via `**NLLanguageRecognizer`** (`Utils.detectLanguage`) for the native engine and as a hint for OmniVoice unless you set a language override in Settings.
+2. For **OmniVoice** and **Supertonic**, **Markdown / newline** helpers (`Utils.omniVoicePauseMarkersForNewlines`, `Utils.omniVoiceNormalizeMarkdownForSpeech`) run on the trimmed text before sanitize.
+3. **Sanitize** with `**Utils.sanitizeForSpeech`** (strip HTML-like tags and comments, decode common entities, normalize whitespace) so pasted markup does not get read aloud literally.
+4. **Pronunciation** substitutions from `**PronunciationManager**`.
+5. **Language hint** via `**NLLanguageRecognizer`** (`Utils.detectLanguage`) for the native engine, as a hint for OmniVoice unless you set a language override, and mapped to Supertonic language codes (or `na`) unless you set **Language override** in Supertonic settings.
 
 The active engine implements `**SpeechEngine**`: `speak(text:language:)` and `stop()`.
 
@@ -74,13 +89,14 @@ The active engine implements `**SpeechEngine**`: `speak(text:language:)` and `st
 | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Native (macOS)**    | `**AVSpeechSynthesizer`**; full system voices, per-language preferred voices, rate mapping in Settings.                                                                                      |
 | **OmniVoice (Local)** | FastAPI + PyTorch; modes (auto / voice design / clone), voice ID, optional instruct and reference text, speed, optional diffusion steps. Server lifecycle is owned by `**OmniVoiceEngine`**. |
+| **Supertonic 3 (Local)** | Official `supertonic serve` + ONNX Runtime; preset voices (M1–M5, F1–F5), `lang`, `speed`, `steps`. Server lifecycle is owned by `**SupertonicEngine`**. |
 
 
-In code, `**TTSEngineType**` only defines **Native** and **OmniVoice**.
+In code, `**TTSEngineType**` defines **Native**, **OmniVoice**, and **Supertonic**.
 
 ### Settings
 
-**Settings** (menu bar → **Settings…** or **⌘,**) includes the global shortcut recorder, speech speed, engine choice, engine-specific options (including OmniVoice), native voice pickers / per-language preferences, and pronunciation rules where implemented.
+**Settings** (menu bar → **Settings…** or **⌘,**) includes the global shortcut recorder, speech speed, engine choice, engine-specific options (OmniVoice and Supertonic), native voice pickers / per-language preferences, and pronunciation rules where implemented. The selected engine is persisted across launches.
 
 ## Project layout (high level)
 
@@ -88,14 +104,15 @@ In code, `**TTSEngineType**` only defines **Native** and **OmniVoice**.
 | Path                               | Purpose                                                                  |
 | ---------------------------------- | ------------------------------------------------------------------------ |
 | `vocalis/App.swift`                | App entry, menu bar, hotkey registration, settings window hosting.       |
-| `vocalis/SpeechManager.swift`      | Engine selection, pipeline, persistence for rate / native voice prefs.   |
+| `vocalis/SpeechManager.swift`      | Engine selection, pipeline, persistence (engine, rate, native / OmniVoice / Supertonic prefs). |
 | `vocalis/TextCaptureManager.swift` | Selection via accessibility + clipboard fallback.                        |
 | `vocalis/SpeechEngine.swift`       | `TTSEngineType` and `SpeechEngine` protocol.                             |
-| `vocalis/*Engine.swift`            | `NativeSpeechEngine`, `OmniVoiceEngine`.                                 |
+| `vocalis/*Engine.swift`            | `NativeSpeechEngine`, `OmniVoiceEngine`, `SupertonicEngine`.             |
 | `vocalis/SettingsView.swift`       | SwiftUI settings UI.                                                     |
 | `omnivoice/`                       | Python project (`pyproject.toml`, `server.py`, `voices/`) for OmniVoice. |
+| `supertonic/`                      | Python project (`pyproject.toml`, `uv.lock`) wrapping `supertonic[serve]`. |
 
 
 ---
 
-**Summary:** Build and run from Xcode, grant Accessibility, optionally `uv sync` in `**omnivoice/`** for local neural TTS. Select text anywhere, press the shortcut or use the menu, and Vocalis sanitizes and speaks it with your chosen engine.
+**Summary:** Build and run from Xcode, grant Accessibility, optionally `uv sync` in `**omnivoice/`** and/or `**supertonic/`** for local neural TTS. Select text anywhere, press the shortcut or use the menu, and Vocalis sanitizes and speaks it with your chosen engine.

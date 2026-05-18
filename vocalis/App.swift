@@ -50,8 +50,10 @@ struct vocalisApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     
     var body: some Scene {
-        MenuBarExtra("V") {
+        MenuBarExtra {
             VocalisMenuBarExtraContent(appDelegate: appDelegate)
+        } label: {
+            Image("MenuBarIcon")
         }
         .menuBarExtraStyle(.menu)
 

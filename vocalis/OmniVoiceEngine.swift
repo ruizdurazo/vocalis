@@ -97,13 +97,14 @@ final class OmniVoiceEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
             self.shouldInterruptNextBuffer = true
             self.sessionId = UUID()
             self.pendingBuffers = 0
-            self.pcmRemainder.removeAll(keepingCapacity: true)
         }
 
         serverQueue.async { [weak self] in
             guard let self else { return }
             do {
                 try self.ensureServerRunning()
+                self.nextChunkIndex = 0
+                self.networkQueue.sync { [weak self] in self?.purgePCMStaging() }
                 let chunks = self.splitIntoChunks(text)
                 self.chunkQueue = chunks
                 self.activeRequestCount = 0
@@ -130,6 +131,7 @@ final class OmniVoiceEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
         serverQueue.async { [weak self] in
             self?.chunkQueue.removeAll()
             self?.activeRequestCount = 0
+            self?.nextChunkIndex = 0
         }
 
         audioQueue.async { [weak self] in
@@ -140,7 +142,6 @@ final class OmniVoiceEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
             self.audioEngine?.reset()
             self.isSpeaking = false
             self.pendingBuffers = 0
-            self.pcmRemainder.removeAll(keepingCapacity: true)
         }
 
         networkQueue.async { [weak self] in
@@ -149,6 +150,7 @@ final class OmniVoiceEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
                 task.cancel()
             }
             self.currentTasks.removeAll()
+            self.purgePCMStaging()
         }
     }
 
@@ -179,7 +181,6 @@ final class OmniVoiceEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
     private var playerNode: AVAudioPlayerNode?
     private var sampleRate: Double = 24_000
 
-    private var pcmRemainder = Data()
     private var shouldInterruptNextBuffer = false
 
     private var sessionId = UUID()
@@ -187,8 +188,24 @@ final class OmniVoiceEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
 
     private var chunkQueue: [String] = []
     private var activeRequestCount = 0
-    private let maxConcurrentRequests = 1
+    /// Several chunks may synthesize in parallel; PCM is always played in chunk index order.
+    private let maxConcurrentRequests = 4
     private var currentTasks: [URLSessionDataTask] = []
+
+    /// Monotonic index for each `/synthesize` request in the current utterance (0, 1, 2, …).
+    private var nextChunkIndex: Int = 0
+    /// Only `playbackChunkIndex` may be converted to audio; later chunks accumulate in `pcmStagingByChunk`.
+    private var playbackChunkIndex: Int = 0
+    private var pcmStagingByChunk: [Int: Data] = [:]
+    private var synthesisCompleteForChunk: Set<Int> = []
+    private var taskIdToChunkIndex: [Int: Int] = [:]
+
+    private func purgePCMStaging() {
+        playbackChunkIndex = 0
+        pcmStagingByChunk.removeAll()
+        synthesisCompleteForChunk.removeAll()
+        taskIdToChunkIndex.removeAll()
+    }
 
     /// Language hint for all chunks in the current `speak` session (BCP-47 or OmniVoice-supported name).
     private var chunkSynthesisLanguage: String?
@@ -433,24 +450,24 @@ final class OmniVoiceEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
     }
 
     private func processNextChunk() {
-        guard !chunkQueue.isEmpty else {
-            if activeRequestCount == 0 {
-                finishSpeaking(session: sessionId)
-            }
-            return
+        while activeRequestCount < maxConcurrentRequests, !chunkQueue.isEmpty {
+            let text = chunkQueue.removeFirst()
+            let chunkIndex = nextChunkIndex
+            nextChunkIndex += 1
+            activeRequestCount += 1
+            synthesize(text: text, chunkIndex: chunkIndex)
         }
 
-        let next = chunkQueue.removeFirst()
-        activeRequestCount += 1
-        synthesize(text: next)
+        if chunkQueue.isEmpty, activeRequestCount == 0 {
+            finishSpeaking(session: sessionId)
+        }
     }
 
-    private func synthesize(text: String) {
-        let mySession = sessionId
-
+    private func synthesize(text: String, chunkIndex: Int) {
         guard let url = URL(string: "/synthesize", relativeTo: serverURL) else {
             print("[OmniVoice] Invalid server URL")
-            finishSpeaking(session: mySession)
+            activeRequestCount -= 1
+            processNextChunk()
             return
         }
 
@@ -487,13 +504,16 @@ final class OmniVoiceEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
             request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         } catch {
             print("[OmniVoice] Failed to encode request: \(error)")
-            finishSpeaking(session: mySession)
+            activeRequestCount -= 1
+            processNextChunk()
             return
         }
 
         let task = urlSession.dataTask(with: request)
-        networkQueue.async { [weak self] in
-            self?.currentTasks.append(task)
+        networkQueue.sync { [weak self] in
+            guard let self else { return }
+            self.taskIdToChunkIndex[task.taskIdentifier] = chunkIndex
+            self.currentTasks.append(task)
             task.resume()
         }
     }
@@ -525,17 +545,13 @@ final class OmniVoiceEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
 
         networkQueue.async { [weak self] in
             guard let self else { return }
-            self.handlePCMData(data)
+            guard let chunkIndex = self.taskIdToChunkIndex[dataTask.taskIdentifier] else { return }
+            self.ingestPCMChunk(chunkIndex: chunkIndex, data: data)
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let mySession = sessionId
-
-        networkQueue.async { [weak self] in
-            guard let self else { return }
-            self.currentTasks.removeAll { $0.taskIdentifier == task.taskIdentifier }
-        }
 
         if let error = error {
             let nsError = error as NSError
@@ -548,10 +564,12 @@ final class OmniVoiceEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
 
         networkQueue.async { [weak self] in
             guard let self else { return }
-            if !self.pcmRemainder.isEmpty {
-                let remaining = self.pcmRemainder
-                self.pcmRemainder.removeAll()
-                self.handlePCMData(remaining)
+            self.currentTasks.removeAll { $0.taskIdentifier == task.taskIdentifier }
+
+            let finishedIndex = self.taskIdToChunkIndex.removeValue(forKey: task.taskIdentifier)
+            if let idx = finishedIndex {
+                self.synthesisCompleteForChunk.insert(idx)
+                self.flushPlaybackHeadIfPossible()
             }
         }
 
@@ -559,24 +577,55 @@ final class OmniVoiceEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
             guard let self else { return }
             if mySession == self.sessionId {
                 self.activeRequestCount = max(0, self.activeRequestCount - 1)
-                if self.activeRequestCount < self.maxConcurrentRequests {
-                    self.processNextChunk()
-                }
+                self.processNextChunk()
             }
         }
     }
 
-    private func handlePCMData(_ data: Data) {
-        pcmRemainder.append(data)
+    private func ingestPCMChunk(chunkIndex: Int, data: Data) {
+        pcmStagingByChunk[chunkIndex, default: Data()].append(data)
+        flushPlaybackHeadIfPossible()
+    }
 
-        let fullBytes = (pcmRemainder.count / 2) * 2
-        guard fullBytes > 0 else { return }
+    /// Emits PCM in strict chunk order: chunk `n+1` never reaches `playPCM` until chunk `n` is fully received and drained.
+    private func flushPlaybackHeadIfPossible() {
+        while true {
+            let index = playbackChunkIndex
+            var buf = pcmStagingByChunk[index] ?? Data()
 
-        let chunk = pcmRemainder.prefix(fullBytes)
-        pcmRemainder.removeFirst(fullBytes)
+            let fullByteLength = (buf.count / 2) * 2
+            if fullByteLength > 0 {
+                let aligned = Data(buf.prefix(fullByteLength))
+                buf.removeFirst(fullByteLength)
+                if buf.isEmpty {
+                    pcmStagingByChunk.removeValue(forKey: index)
+                } else {
+                    pcmStagingByChunk[index] = buf
+                }
+                audioQueue.sync { [weak self] in
+                    self?.playPCM(aligned)
+                }
+                continue
+            }
 
-        audioQueue.sync { [weak self] in
-            self?.playPCM(chunk)
+            if buf.isEmpty {
+                if synthesisCompleteForChunk.contains(index) {
+                    pcmStagingByChunk.removeValue(forKey: index)
+                    playbackChunkIndex += 1
+                    continue
+                }
+                return
+            }
+
+            // Single trailing byte waiting for another byte; or complete with odd tail.
+            if synthesisCompleteForChunk.contains(index) {
+                pcmStagingByChunk.removeValue(forKey: index)
+                playbackChunkIndex += 1
+                continue
+            }
+
+            pcmStagingByChunk[index] = buf
+            return
         }
     }
 

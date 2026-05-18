@@ -115,6 +115,36 @@ struct SettingsView: View {
                         }
                         .padding(8)
                     }
+                } else if speechManager.currentEngineType == .supertonic {
+                    GroupBox("Supertonic 3") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Picker("Voice", selection: $speechManager.supertonicVoiceName) {
+                                ForEach(SupertonicBuiltinVoice.allCases) { voice in
+                                    Text(voice.menuTitle).tag(voice.rawValue)
+                                }
+                            }
+                            .pickerStyle(.menu)
+
+                            Picker("Quality (steps)", selection: $speechManager.supertonicSteps) {
+                                ForEach(SupertonicStepsPreset.allCases) { preset in
+                                    Text(preset.menuTitle).tag(preset.rawValue)
+                                }
+                            }
+                            .pickerStyle(.menu)
+
+                            LabeledContent("Language override") {
+                                TextField("e.g. en (empty = auto)", text: $speechManager.supertonicLanguageOverride)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(maxWidth: 220)
+                            }
+
+                            Text("First run downloads the ONNX model (requires network). CPU inference via `uv run supertonic serve` from the supertonic/ folder.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(8)
+                    }
                 }
             }
             

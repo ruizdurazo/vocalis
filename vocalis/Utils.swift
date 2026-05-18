@@ -22,6 +22,73 @@ struct Utils {
         return s
     }
 
+    /// Removes / neutralizes characters Supertonic’s model rejects before they hit `validate_text`
+    /// (unicode indexer). Common in pasted rich text:
+    /// - **U+FFFC** OBJECT REPLACEMENT CHARACTER — embed placeholder (Word, PDF, browsers).
+    /// - **U+FFFD** REPLACEMENT CHARACTER — invalid UTF-8 substitute.
+    /// - **U+FEFF** BOM, zero-width / bidi format characters — often invisible but not in the TTS vocabulary.
+    /// - **Emoji presentation** scalars (**U+FE0F**, **U+FE0E**) and **U+20E3** combining enclosing keycap (digit keycap emoji).
+    /// - **Typographic quotes and dashes** (e.g. **U+201E „**) — not in the indexer; mapped to ASCII like
+    ///   Supertonic’s own `_normalize_symbols`, which runs *after* validation on the server.
+    static func sanitizeForSupertonic(_ text: String) -> String {
+        var s = applySupertonicTypographicReplacements(text)
+        s = s.replacingOccurrences(of: "\u{FFFC}", with: " ")
+        s = s.replacingOccurrences(of: "\u{FFFD}", with: " ")
+        s = s.replacingOccurrences(of: "\u{FEFF}", with: "")
+
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(s.unicodeScalars.count)
+        for sc in s.unicodeScalars where !isSupertonicStrippedFormatScalar(sc) {
+            out.append(sc)
+        }
+
+        return String(out)
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Maps punctuation Supertonic’s `UnicodeProcessor.validate_text` rejects to ASCII / spaces,
+    /// aligned with `supertonic.core._SYMBOL_REPLACEMENTS` plus common low-9 / guillemet quotes.
+    private static func applySupertonicTypographicReplacements(_ text: String) -> String {
+        var s = text
+        let pairs: [(String, String)] = [
+            ("\u{2013}", "-"), ("\u{2011}", "-"), ("\u{2014}", "-"),
+            ("\u{201C}", "\""), ("\u{201D}", "\""),
+            ("\u{2018}", "'"), ("\u{2019}", "'"),
+            ("\u{201E}", "\""), ("\u{201A}", "'"),
+            ("\u{00AB}", "\""), ("\u{00BB}", "\""),
+            ("\u{2039}", "'"), ("\u{203A}", "'"),
+            ("\u{00B4}", "'"),
+            ("\u{00AF}", " "),
+            ("`", "'"),
+            ("[", " "), ("]", " "), ("|", " "), ("/", " "), ("#", " "),
+            ("\u{2192}", " "), ("\u{2190}", " ")
+        ]
+        for (from, to) in pairs {
+            s = s.replacingOccurrences(of: from, with: to)
+        }
+        return s
+    }
+
+    private static func isSupertonicStrippedFormatScalar(_ sc: Unicode.Scalar) -> Bool {
+        switch sc.value {
+        case 0x00AD: return true // soft hyphen
+        case 0x034F: return true // combining grapheme joiner
+        case 0x061C: return true // arabic letter mark
+        case 0x115F, 0x1160: return true // hangul fillers
+        case 0x17B4, 0x17B5: return true // khmer invisible vowels
+        case 0x180E: return true // mongolian vowel separator
+        case 0x200B...0x200F: return true // ZWSP, ZWNJ, ZWJ, LRM, RLM, etc.
+        case 0x202A...0x202E: return true // bidi embedding / override
+        case 0x2060...0x2064: return true // word joiner, invisible plus, …
+        case 0x2066...0x2069: return true // isolate / pop directional isolate
+        case 0x20E3: return true // combining enclosing keycap (emoji digit keycaps, e.g. 1⃣)
+        case 0xFE0E, 0xFE0F: return true // text / emoji presentation variation selectors (e.g. 1️⃣)
+        case 0xFEFF: return true // BOM (defensive; often already removed)
+        default: return false
+        }
+    }
+
     /// Sanitize captured text into plain speech-friendly content.
     ///
     /// This removes HTML-like tags (e.g. `<aside>`) that can disrupt native TTS,
@@ -129,7 +196,8 @@ struct Utils {
     ///
     /// Notes:
     /// - This is a best-effort heuristic for TTS; it favors "nice" boundaries over perfect packing.
-    /// - If a single sentence exceeds the limits, we further split it on word boundaries.
+    /// - If a single sentence exceeds the limits, it is split on **whitespace** between words; only a
+    ///   token with **no** whitespace that still exceeds `maxLength` is split by **character** count.
     static func chunkText(text: String, maxLength: Int = 500, maxWords: Int? = nil) -> [String] {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
@@ -197,14 +265,7 @@ struct Utils {
                 if let mw = maxW {
                     chunks.append(contentsOf: splitByWords(sentence, maxWords: mw, maxLength: maxLength))
                 } else {
-                    // No maxWords; fall back to a coarse split by characters (rare).
-                    var start = sentence.startIndex
-                    while start < sentence.endIndex {
-                        let end = sentence.index(start, offsetBy: maxLength, limitedBy: sentence.endIndex) ?? sentence.endIndex
-                        let piece = String(sentence[start..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !piece.isEmpty { chunks.append(piece) }
-                        start = end
-                    }
+                    chunks.append(contentsOf: splitLongSegmentRespectingWhitespace(sentence, maxLength: maxLength))
                 }
                 return true
             }
@@ -230,6 +291,73 @@ struct Utils {
         
         flushCurrent()
         return chunks
+    }
+
+    /// Packs whitespace-separated tokens into segments of at most `maxLength` characters.
+    /// Splits only on whitespace between tokens; a single token longer than `maxLength` (no whitespace inside it)
+    /// is split by character as a last resort.
+    private static func splitLongSegmentRespectingWhitespace(_ s: String, maxLength: Int) -> [String] {
+        let words = s.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).map(String.init)
+        guard !words.isEmpty else {
+            return s.isEmpty ? [] : splitRunExceedingMaxLengthByCharacters(s, maxLength: maxLength)
+        }
+
+        var chunks: [String] = []
+        var current = ""
+
+        func appendCharacterChunks(of run: String) {
+            var start = run.startIndex
+            while start < run.endIndex {
+                let end = run.index(start, offsetBy: maxLength, limitedBy: run.endIndex) ?? run.endIndex
+                chunks.append(String(run[start..<end]))
+                start = end
+            }
+        }
+
+        for w in words where !w.isEmpty {
+            if w.count > maxLength {
+                if !current.isEmpty {
+                    chunks.append(current)
+                    current = ""
+                }
+                appendCharacterChunks(of: w)
+                continue
+            }
+
+            let candidate = current.isEmpty ? w : "\(current) \(w)"
+            if candidate.count <= maxLength {
+                current = candidate
+            } else {
+                if !current.isEmpty {
+                    chunks.append(current)
+                }
+                current = w
+            }
+        }
+
+        if !current.isEmpty {
+            chunks.append(current)
+        }
+        return chunks
+    }
+
+    /// Last resort: no whitespace to form words; slice by `maxLength` grapheme clusters (Character count).
+    private static func splitRunExceedingMaxLengthByCharacters(_ s: String, maxLength: Int) -> [String] {
+        guard maxLength > 0 else { return s.isEmpty ? [] : [s] }
+        var out: [String] = []
+        var chars: [Character] = []
+        chars.reserveCapacity(min(maxLength, s.count))
+        for ch in s {
+            chars.append(ch)
+            if chars.count == maxLength {
+                out.append(String(chars))
+                chars.removeAll(keepingCapacity: true)
+            }
+        }
+        if !chars.isEmpty {
+            out.append(String(chars))
+        }
+        return out
     }
     
     static func showAlert(message: String) {
