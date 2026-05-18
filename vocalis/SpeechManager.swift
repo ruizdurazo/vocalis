@@ -76,7 +76,7 @@ class SpeechManager: ObservableObject {
         }
     }
 
-    @Published var supertonicSteps: Int = SupertonicStepsPreset.s8.rawValue {
+    @Published var supertonicSteps: Int = SupertonicStepsPreset.s12.rawValue {
         didSet {
             let normalized = SupertonicStepsPreset.normalized(supertonicSteps)
             if normalized != supertonicSteps {
@@ -152,7 +152,7 @@ class SpeechManager: ObservableObject {
         if let storedSteps = UserDefaults.standard.object(forKey: Self.supertonicStepsDefaultsKey) as? Int {
             supertonicSteps = SupertonicStepsPreset.normalized(storedSteps)
         } else {
-            supertonicSteps = SupertonicStepsPreset.s8.rawValue
+            supertonicSteps = SupertonicStepsPreset.s12.rawValue
         }
         supertonicEngine.steps = supertonicSteps
 

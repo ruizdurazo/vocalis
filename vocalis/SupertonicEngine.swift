@@ -27,36 +27,26 @@ enum SupertonicBuiltinVoice: String, CaseIterable, Identifiable {
     var menuTitle: String { rawValue }
 }
 
-/// Maps to HTTP `steps` (server → `total_steps`). Practical range 5 (faster) … 12 (higher quality).
+/// Maps to HTTP `steps` (server → `total_steps`). 8 (lower) … 16 (high quality); 12 is default.
 enum SupertonicStepsPreset: Int, CaseIterable, Identifiable {
-    case s5 = 5
-    case s6 = 6
-    case s7 = 7
     case s8 = 8
-    case s9 = 9
-    case s10 = 10
-    case s11 = 11
     case s12 = 12
+    case s16 = 16
 
     var id: Int { rawValue }
 
     var menuTitle: String {
         switch self {
-        case .s5: return "5 — Fastest"
-        case .s6: return "6"
-        case .s7: return "7"
-        case .s8: return "8 — Default"
-        case .s9: return "9"
-        case .s10: return "10"
-        case .s11: return "11"
-        case .s12: return "12 — Highest quality"
+        case .s8: return "8 — Faster"
+        case .s12: return "12 — Default"
+        case .s16: return "16 — Higher quality"
         }
     }
 
     static func normalized(_ steps: Int) -> Int {
         if SupertonicStepsPreset(rawValue: steps) != nil { return steps }
         let values = SupertonicStepsPreset.allCases.map(\.rawValue)
-        return values.min(by: { abs($0 - steps) < abs($1 - steps) }) ?? Self.s8.rawValue
+        return values.min(by: { abs($0 - steps) < abs($1 - steps) }) ?? Self.s12.rawValue
     }
 }
 
@@ -167,8 +157,8 @@ final class SupertonicEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
     /// Kept in sync with `SpeechManager.speechRate`; clamped to 0.7…2.0 for the server.
     var speed: Float = 1.0
 
-    /// Maps to HTTP `steps` → server `total_steps` (quality). Typical range 5…12.
-    var steps: Int = 8
+    /// Maps to HTTP `steps` → server `total_steps` (quality). Typical range 8…16.
+    var steps: Int = 12
 
     private(set) var isSpeaking: Bool = false
 

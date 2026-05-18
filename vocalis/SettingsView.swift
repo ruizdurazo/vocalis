@@ -138,10 +138,10 @@ struct SettingsView: View {
                                     .frame(maxWidth: 220)
                             }
 
-                            Text("First run downloads the ONNX model (requires network). CPU inference via `uv run supertonic serve` from the supertonic/ folder.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                            // Text("First run downloads the ONNX model (requires network). CPU inference via `uv run supertonic serve` from the supertonic/ folder.")
+                            //     .font(.caption)
+                            //     .foregroundStyle(.secondary)
+                            //     .fixedSize(horizontal: false, vertical: true)
                         }
                         .padding(8)
                     }
