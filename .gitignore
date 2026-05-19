@@ -71,7 +71,7 @@ crashlytics-build.properties
 # ML Model
 ml_model/models/
 ml_model/.venv/
-ml_model/__pycache__/
 
 # Python
+__pycache__/
 .venv/
