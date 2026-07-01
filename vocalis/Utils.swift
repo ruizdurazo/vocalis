@@ -30,6 +30,8 @@ struct Utils {
     /// - **Emoji presentation** scalars (**U+FE0F**, **U+FE0E**) and **U+20E3** combining enclosing keycap (digit keycap emoji).
     /// - **Typographic quotes and dashes** (e.g. **U+201E „**) — not in the indexer; mapped to ASCII like
     ///   Supertonic’s own `_normalize_symbols`, which runs *after* validation on the server.
+    /// - **Non-ASCII symbols** (e.g. **U+25B6 ▶**, emoji, geometric shapes) — replaced with a space;
+    ///   ASCII symbols such as `$` and `+` are kept.
     static func sanitizeForSupertonic(_ text: String) -> String {
         var s = applySupertonicTypographicReplacements(text)
         s = s.replacingOccurrences(of: "\u{FFFC}", with: " ")
@@ -38,13 +40,42 @@ struct Utils {
 
         var out = String.UnicodeScalarView()
         out.reserveCapacity(s.unicodeScalars.count)
-        for sc in s.unicodeScalars where !isSupertonicStrippedFormatScalar(sc) {
-            out.append(sc)
+        for sc in s.unicodeScalars {
+            switch supertonicScalarAction(sc) {
+            case .keep:
+                out.append(sc)
+            case .drop:
+                continue
+            case .space:
+                out.append(" ")
+            }
         }
 
         return String(out)
             .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private enum SupertonicScalarAction {
+        case keep, drop, space
+    }
+
+    /// Per-scalar policy for Supertonic: drop invisible/format controls, space out symbols the model lacks.
+    private static func supertonicScalarAction(_ sc: Unicode.Scalar) -> SupertonicScalarAction {
+        if isSupertonicStrippedFormatScalar(sc) { return .drop }
+        switch sc.properties.generalCategory {
+        case .control:
+            switch sc.value {
+            case 0x09, 0x0A, 0x0D: return .space
+            default: return .drop
+            }
+        case .surrogate, .unassigned, .privateUse:
+            return .drop
+        case .mathSymbol, .currencySymbol, .modifierSymbol, .otherSymbol:
+            return sc.value > 0x7F ? .space : .keep
+        default:
+            return .keep
+        }
     }
 
     /// Maps punctuation Supertonic’s `UnicodeProcessor.validate_text` rejects to ASCII / spaces,
