@@ -10,6 +10,8 @@ class SpeechManager: ObservableObject {
     private static let supertonicVoiceDefaultsKey = "supertonicVoice"
     private static let supertonicStepsDefaultsKey = "supertonicSteps"
     private static let supertonicLanguageOverrideDefaultsKey = "supertonicLanguageOverride"
+    private static let qwen3VoiceDefaultsKey = "qwen3Voice"
+    private static let qwen3LanguageOverrideDefaultsKey = "qwen3LanguageOverride"
 
     @Published var currentEngineType: TTSEngineType = .native {
         didSet {
@@ -95,6 +97,32 @@ class SpeechManager: ObservableObject {
         }
     }
 
+    // MARK: - Qwen3 engine settings
+
+    @Published var qwen3VoiceName: String = Qwen3BuiltinVoice.defaultVoice.rawValue {
+        didSet {
+            let allowed = Set(Qwen3BuiltinVoice.allCases.map(\.rawValue))
+            if !allowed.contains(qwen3VoiceName) {
+                qwen3VoiceName = Qwen3BuiltinVoice.defaultVoice.rawValue
+                return
+            }
+            qwen3Engine.voiceName = qwen3VoiceName
+            UserDefaults.standard.set(qwen3VoiceName, forKey: Self.qwen3VoiceDefaultsKey)
+        }
+    }
+
+    @Published var qwen3LanguageOverride: String = Qwen3LanguageOverride.auto.rawValue {
+        didSet {
+            let normalized = Qwen3LanguageOverride.normalized(qwen3LanguageOverride).rawValue
+            if normalized != qwen3LanguageOverride {
+                qwen3LanguageOverride = normalized
+                return
+            }
+            qwen3Engine.languageOverride = normalized
+            UserDefaults.standard.set(normalized, forKey: Self.qwen3LanguageOverrideDefaultsKey)
+        }
+    }
+
     // MARK: - Voice Data
 
     struct VoiceGroup: Identifiable {
@@ -115,6 +143,7 @@ class SpeechManager: ObservableObject {
     private var nativeEngine = NativeSpeechEngine()
     private var omniVoiceEngine = OmniVoiceEngine()
     private var supertonicEngine = SupertonicEngine()
+    private var qwen3Engine = Qwen3Engine()
 
     init() {
         self.engine = nativeEngine
@@ -160,6 +189,21 @@ class SpeechManager: ObservableObject {
             supertonicLanguageOverride = lo
         }
         supertonicEngine.languageOverride = supertonicLanguageOverride
+
+        if let qv = UserDefaults.standard.string(forKey: Self.qwen3VoiceDefaultsKey),
+           Qwen3BuiltinVoice.allCases.map(\.rawValue).contains(qv) {
+            qwen3VoiceName = qv
+        } else {
+            qwen3VoiceName = Qwen3BuiltinVoice.defaultVoice.rawValue
+        }
+        qwen3Engine.voiceName = qwen3VoiceName
+
+        if let ql = UserDefaults.standard.string(forKey: Self.qwen3LanguageOverrideDefaultsKey) {
+            qwen3LanguageOverride = Qwen3LanguageOverride.normalized(ql).rawValue
+        } else {
+            qwen3LanguageOverride = Qwen3LanguageOverride.auto.rawValue
+        }
+        qwen3Engine.languageOverride = qwen3LanguageOverride
 
         if let raw = UserDefaults.standard.string(forKey: Self.ttsEngineTypeDefaultsKey),
            let persisted = TTSEngineType(rawValue: raw),
@@ -212,6 +256,10 @@ class SpeechManager: ObservableObject {
         case .supertonic:
             engine = supertonicEngine
             supertonicEngine.speed = speechRate
+        case .qwen3:
+            engine = qwen3Engine
+            qwen3Engine.voiceName = qwen3VoiceName
+            qwen3Engine.languageOverride = qwen3LanguageOverride
         }
     }
 
@@ -220,7 +268,8 @@ class SpeechManager: ObservableObject {
         guard !trimmed.isEmpty else { return }
 
         let beforeSanitize =
-            (currentEngineType == .omnivoice || currentEngineType == .supertonic)
+            (currentEngineType == .omnivoice || currentEngineType == .supertonic
+                || currentEngineType == .qwen3)
             ? Utils.omniVoiceNormalizeMarkdownForSpeech(
                 Utils.omniVoicePauseMarkersForNewlines(trimmed)
             )
@@ -236,11 +285,24 @@ class SpeechManager: ObservableObject {
         if currentEngineType == .supertonic {
             supertonicEngine.speed = speechRate
         }
+        if currentEngineType == .qwen3 {
+            qwen3Engine.voiceName = qwen3VoiceName
+            qwen3Engine.languageOverride = qwen3LanguageOverride
+        }
+
         engine.speak(text: processedText, language: detectedLanguage)
     }
 
     func stopSpeaking() {
         engine.stop()
+    }
+
+    /// Stops playback and shuts down any local Python TTS servers (OmniVoice, Supertonic, Qwen3).
+    func shutdown() {
+        engine.stop()
+        omniVoiceEngine.shutdown()
+        supertonicEngine.shutdown()
+        qwen3Engine.shutdown()
     }
 
     func preferredNativeVoiceIdentifier(forBaseLanguageCode languageCode: String) -> String {

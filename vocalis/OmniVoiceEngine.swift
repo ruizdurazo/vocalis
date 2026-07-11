@@ -139,7 +139,6 @@ final class OmniVoiceEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
             self.sessionId = UUID()
             self.playerNode?.stop()
             self.audioEngine?.stop()
-            self.audioEngine?.reset()
             self.isSpeaking = false
             self.pendingBuffers = 0
         }
@@ -158,6 +157,34 @@ final class OmniVoiceEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
     func discardRunningServer() {
         serverQueue.async { [weak self] in
             self?.stopServer()
+        }
+    }
+
+    func shutdown() {
+        serverQueue.sync { [weak self] in
+            guard let self else { return }
+            self.chunkQueue.removeAll()
+            self.activeRequestCount = 0
+            self.nextChunkIndex = 0
+            self.stopServer()
+        }
+
+        networkQueue.sync { [weak self] in
+            guard let self else { return }
+            for task in self.currentTasks {
+                task.cancel()
+            }
+            self.currentTasks.removeAll()
+            self.purgePCMStaging()
+        }
+
+        audioQueue.sync { [weak self] in
+            guard let self else { return }
+            self.sessionId = UUID()
+            self.playerNode?.stop()
+            self.audioEngine?.stop()
+            self.isSpeaking = false
+            self.pendingBuffers = 0
         }
     }
 
@@ -216,7 +243,7 @@ final class OmniVoiceEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
     }
 
     deinit {
-        stopServer()
+        LocalPythonServerLifecycle.stop(&serverProcess, logPrefix: "[OmniVoice]")
     }
 
     private var serverURL: URL {
@@ -248,7 +275,11 @@ final class OmniVoiceEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
         }
 
         let process = Process()
-        if let uvPath = locateExecutable(named: "uv") {
+        let projectRoot = (scriptPath as NSString).deletingLastPathComponent
+        if let pythonPath = LocalPythonServerLifecycle.locateProjectPython(in: projectRoot) {
+            process.executableURL = URL(fileURLWithPath: pythonPath)
+            process.arguments = [scriptPath] + args
+        } else if let uvPath = locateExecutable(named: "uv") {
             process.executableURL = URL(fileURLWithPath: uvPath)
             process.arguments = ["run", scriptPath] + args
         } else if let pythonPath = locateExecutable(named: "python3") {
@@ -292,11 +323,7 @@ final class OmniVoiceEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
     }
 
     private func stopServer() {
-        if let process = serverProcess, process.isRunning {
-            process.terminate()
-            print("[OmniVoice] Server stopped")
-        }
-        serverProcess = nil
+        LocalPythonServerLifecycle.stop(&serverProcess, logPrefix: "[OmniVoice]")
     }
 
     private func isServerHealthy() -> Bool {
@@ -657,14 +684,30 @@ final class OmniVoiceEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
     }
 
     private func ensureEngineRunning() {
-        guard let audioEngine else { return }
-        if !audioEngine.isRunning {
-            do {
-                try audioEngine.start()
-            } catch {
-                print("[OmniVoice] Failed to start audio engine: \(error)")
-            }
+        prepareAudioEngineForPlayback()
+    }
+
+    private func prepareAudioEngineForPlayback() {
+        if audioEngine == nil || playerNode == nil {
+            setupAudio(sampleRate: sampleRate)
         }
+        guard let audioEngine else { return }
+        if audioEngine.isRunning { return }
+        do {
+            try audioEngine.start()
+        } catch {
+            print("[OmniVoice] Audio engine start failed (\(error)); rebuilding graph")
+            tearDownAudioGraph()
+            setupAudio(sampleRate: sampleRate)
+            try? self.audioEngine?.start()
+        }
+    }
+
+    private func tearDownAudioGraph() {
+        playerNode?.stop()
+        audioEngine?.stop()
+        audioEngine = nil
+        playerNode = nil
     }
 
     private func playPCM(_ pcmBytes: Data) {
@@ -728,7 +771,6 @@ final class OmniVoiceEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
                     if self.pendingBuffers == 0 {
                         self.playerNode?.stop()
                         self.audioEngine?.stop()
-                        self.audioEngine?.reset()
                         self.isSpeaking = false
                     }
                 }

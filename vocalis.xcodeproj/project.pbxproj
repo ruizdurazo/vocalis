@@ -27,6 +27,7 @@
 		10B47AE62EEA20E60080339F /* vocalis.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = vocalis.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		10C0A0E22F00000400A1FD8A /* omnivoice */ = {isa = PBXFileReference; lastKnownFileType = folder; path = omnivoice; sourceTree = "<group>"; };
 		10C0A0E32F00000400A1FD8B /* supertonic */ = {isa = PBXFileReference; lastKnownFileType = folder; path = supertonic; sourceTree = "<group>"; };
+		10C0A0E52F00000400A1FD8D /* qwen3 */ = {isa = PBXFileReference; lastKnownFileType = folder; path = qwen3; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -74,6 +75,7 @@
 			children = (
 				10C0A0E22F00000400A1FD8A /* omnivoice */,
 				10C0A0E32F00000400A1FD8B /* supertonic */,
+				10C0A0E52F00000400A1FD8D /* qwen3 */,
 				10B47AE82EEA20E60080339F /* vocalis */,
 				10B47AE72EEA20E60080339F /* Products */,
 				10A1066F2EECD84B00A1FD8A /* Frameworks */,

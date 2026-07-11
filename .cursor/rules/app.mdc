@@ -2,7 +2,7 @@
 alwaysApply: true
 ---
 
-Vocalis is a macOS status bar application that allows you to speak selected text using the system's text-to-speech engine, a local OmniVoice server, or a local Supertonic 3 server.
+Vocalis is a macOS status bar application that allows you to speak selected text using the system's text-to-speech engine, a local OmniVoice server, a local Supertonic 3 server, or a local Qwen3-TTS server.
 
 The application is written in Swift and uses the SwiftUI framework.
 
@@ -16,11 +16,12 @@ The project is organized into the following files:
 
 ## Engines
 
-Vocalis supports three TTS engines:
+Vocalis supports four TTS engines:
 
 - `Native`: The system's text-to-speech engine (`AVSpeechSynthesizer`).
 - `OmniVoice`: A local TTS engine using [k2-fsa/OmniVoice](https://github.com/k2-fsa/OmniVoice), driven by a FastAPI server in `omnivoice/server.py` (started via `uv run` from the app). **CPU is the supported path**; PyTorch MPS is experimental and often crashes during synthesis on Apple Silicon.
 - `Supertonic 3`: A local ONNX TTS engine using [Supertone/supertonic-3](https://huggingface.co/Supertone/supertonic-3), driven by `supertonic serve` from the `supertonic/` Python project (`uv run supertonic serve`, started by the app). **CPU / ONNX Runtime** is the supported path.
+- `Qwen3-TTS`: A local MLX TTS engine using [Qwen3-TTS-12Hz-0.6B-Base](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) via [MLX-Audio](https://github.com/Blaizzy/mlx-audio) (`mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit`), driven by `qwen3/server.py` (`uv run server.py`, started by the app). **Apple Silicon only**; Base model with reference voice cloning. Apache-2.0.
 
 ## Text Capture
 

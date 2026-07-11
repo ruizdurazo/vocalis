@@ -216,7 +216,6 @@ final class SupertonicEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
             self.sessionId = UUID()
             self.playerNode?.stop()
             self.audioEngine?.stop()
-            self.audioEngine?.reset()
             self.isSpeaking = false
             self.pendingBuffers = 0
         }
@@ -234,6 +233,34 @@ final class SupertonicEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
     func discardRunningServer() {
         serverQueue.async { [weak self] in
             self?.stopServer()
+        }
+    }
+
+    func shutdown() {
+        serverQueue.sync { [weak self] in
+            guard let self else { return }
+            self.chunkQueue.removeAll()
+            self.activeRequestCount = 0
+            self.nextChunkIndex = 0
+            self.stopServer()
+        }
+
+        networkQueue.sync { [weak self] in
+            guard let self else { return }
+            for task in self.currentTasks {
+                task.cancel()
+            }
+            self.currentTasks.removeAll()
+            self.purgeStaging()
+        }
+
+        audioQueue.sync { [weak self] in
+            guard let self else { return }
+            self.sessionId = UUID()
+            self.playerNode?.stop()
+            self.audioEngine?.stop()
+            self.isSpeaking = false
+            self.pendingBuffers = 0
         }
     }
 
@@ -283,7 +310,7 @@ final class SupertonicEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
     }
 
     deinit {
-        stopServer()
+        LocalPythonServerLifecycle.stop(&serverProcess, logPrefix: "[Supertonic]")
     }
 
     private var serverURL: URL {
@@ -321,20 +348,18 @@ final class SupertonicEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
         ]
 
         let process = Process()
-        if let uvPath = locateExecutable(named: "uv") {
+        let venvBin = (projectURL.appendingPathComponent(".venv/bin/supertonic")).path
+        if FileManager.default.isExecutableFile(atPath: venvBin) {
+            process.executableURL = URL(fileURLWithPath: venvBin)
+            process.arguments = serveArgs
+        } else if let uvPath = locateExecutable(named: "uv") {
             process.executableURL = URL(fileURLWithPath: uvPath)
             process.arguments = ["run", "supertonic"] + serveArgs
+        } else if let global = locateExecutable(named: "supertonic") {
+            process.executableURL = URL(fileURLWithPath: global)
+            process.arguments = serveArgs
         } else {
-            let venvBin = (projectURL.appendingPathComponent(".venv/bin/supertonic")).path
-            if FileManager.default.isExecutableFile(atPath: venvBin) {
-                process.executableURL = URL(fileURLWithPath: venvBin)
-                process.arguments = serveArgs
-            } else if let global = locateExecutable(named: "supertonic") {
-                process.executableURL = URL(fileURLWithPath: global)
-                process.arguments = serveArgs
-            } else {
-                throw SupertonicError.runnerNotFound
-            }
+            throw SupertonicError.runnerNotFound
         }
 
         process.currentDirectoryURL = projectURL
@@ -370,11 +395,7 @@ final class SupertonicEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
     }
 
     private func stopServer() {
-        if let process = serverProcess, process.isRunning {
-            process.terminate()
-            print("[Supertonic] Server stopped")
-        }
-        serverProcess = nil
+        LocalPythonServerLifecycle.stop(&serverProcess, logPrefix: "[Supertonic]")
     }
 
     /// Returns true when the server responds HTTP 200 on `/v1/health` (503 while model loads).
@@ -697,14 +718,30 @@ final class SupertonicEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
     }
 
     private func ensureEngineRunning() {
-        guard let audioEngine else { return }
-        if !audioEngine.isRunning {
-            do {
-                try audioEngine.start()
-            } catch {
-                print("[Supertonic] Failed to start audio engine: \(error)")
-            }
+        prepareAudioEngineForPlayback()
+    }
+
+    private func prepareAudioEngineForPlayback() {
+        if audioEngine == nil || playerNode == nil {
+            setupAudio(sampleRate: sampleRate)
         }
+        guard let audioEngine else { return }
+        if audioEngine.isRunning { return }
+        do {
+            try audioEngine.start()
+        } catch {
+            print("[Supertonic] Audio engine start failed (\(error)); rebuilding graph")
+            tearDownAudioGraph()
+            setupAudio(sampleRate: sampleRate)
+            try? self.audioEngine?.start()
+        }
+    }
+
+    private func tearDownAudioGraph() {
+        playerNode?.stop()
+        audioEngine?.stop()
+        audioEngine = nil
+        playerNode = nil
     }
 
     private func playPCM(_ pcmBytes: Data) {
@@ -768,7 +805,6 @@ final class SupertonicEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
                     if self.pendingBuffers == 0 {
                         self.playerNode?.stop()
                         self.audioEngine?.stop()
-                        self.audioEngine?.reset()
                         self.isSpeaking = false
                     }
                 }

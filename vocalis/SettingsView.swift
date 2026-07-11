@@ -145,6 +145,40 @@ struct SettingsView: View {
                         }
                         .padding(8)
                     }
+                } else if speechManager.currentEngineType == .qwen3 {
+                    GroupBox("Qwen3-TTS") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Picker("Voice", selection: $speechManager.qwen3VoiceName) {
+                                ForEach(Qwen3BuiltinVoice.allCases) { voice in
+                                    Text(voice.menuTitle).tag(voice.rawValue)
+                                }
+                            }
+                            .pickerStyle(.menu)
+
+                            Picker("Language", selection: $speechManager.qwen3LanguageOverride) {
+                                ForEach(Qwen3LanguageOverride.allCases) { language in
+                                    Text(language.menuTitle).tag(language.rawValue)
+                                }
+                            }
+                            .pickerStyle(.menu)
+
+                            Text("Clones from `qwen3/voices/<id>.wav` + matching `.txt` transcript. Replace those files to change the speaker. Language forces Qwen’s `lang_code` (Auto uses system detection). Speech Speed is not applied for this engine yet.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            Text("Runs locally via `uv run server.py` from qwen3/ (Apple Silicon / MLX). First run downloads the 0.6B Base weights from Hugging Face and can take several minutes.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            Text("Apache-2.0. Model: Qwen3-TTS-12Hz-0.6B-Base via MLX-Audio.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(8)
+                    }
                 }
             }
             

@@ -39,7 +39,7 @@ private struct VocalisMenuBarExtraContent: View {
         Divider()
 
         Button("Quit") {
-            NSApplication.shared.terminate(nil)
+            appDelegate.quitApplication()
         }
         .keyboardShortcut("q", modifiers: .command)
     }
@@ -77,13 +77,31 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var speechManager = SpeechManager()
     var textCaptureManager = TextCaptureManager()
     let launchAtLogin = LaunchAtLoginManager()
-    
+
+    private var hasShutdownServers = false
+
     // KeyboardShortcuts callbacks can fire more than once depending on key-up ordering.
     // Debounce to avoid interrupting speech via a rapid second call.
     private var lastSpeakSelectedTextAt: CFAbsoluteTime = 0
     private let speakSelectedTextDebounceSeconds: CFAbsoluteTime = 0.35
 
+    func quitApplication() {
+        shutdownServersIfNeeded()
+        NSApplication.shared.terminate(nil)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        shutdownServersIfNeeded()
+    }
+
+    private func shutdownServersIfNeeded() {
+        guard !hasShutdownServers else { return }
+        hasShutdownServers = true
+        speechManager.shutdown()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        ProcessInfo.processInfo.disableSuddenTermination()
         // Register global hotkey handler
         KeyboardShortcuts.onKeyUp(for: .speakSelectedText) { [weak self] in
             self?.speakSelectedText()
