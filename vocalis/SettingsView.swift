@@ -162,7 +162,7 @@ struct SettingsView: View {
                             }
                             .pickerStyle(.menu)
 
-                            Text("Clones from `qwen3/voices/<id>.wav` + matching `.txt` transcript. Replace those files to change the speaker. Language forces Qwen’s `lang_code` (Auto uses system detection). Speech Speed is not applied for this engine yet.")
+                            Text("Voice Auto picks `qwen3/voices/<lang>.wav` from detected language (en/de/es/fr/it), otherwise `default`. Language forces Qwen’s `lang_code` and also steers Auto voice selection. Speech Speed is not applied for this engine yet.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)

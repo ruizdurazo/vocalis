@@ -13,15 +13,71 @@ private let qwen3ModelID = "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit"
 private let qwen3SampleRate: Double = 24_000
 
 /// Built-in Qwen3 clone voice. Maps to bundled `qwen3/voices/<id>.wav` + `.txt`.
+/// `auto` picks a language-specific sample from detected / overridden language.
 enum Qwen3BuiltinVoice: String, CaseIterable, Identifiable {
+    case auto = "auto"
     case defaultVoice = "default"
+    case english = "en"
+    case german = "de"
+    case spanish = "es"
+    case french = "fr"
+    case italian = "it"
 
     var id: String { rawValue }
 
     var menuTitle: String {
         switch self {
-        case .defaultVoice: return "Default (reference clone)"
+        case .auto: return "Auto (by language)"
+        case .defaultVoice: return "Default (fallback)"
+        case .english: return "English (en)"
+        case .german: return "German (de)"
+        case .spanish: return "Spanish (es)"
+        case .french: return "French (fr)"
+        case .italian: return "Italian (it)"
         }
+    }
+
+    /// Voice IDs that have dedicated `qwen3/voices/<id>.wav` samples for routing.
+    static let languageSampleIDs: Set<String> = [
+        english.rawValue,
+        german.rawValue,
+        spanish.rawValue,
+        french.rawValue,
+        italian.rawValue,
+    ]
+
+    /// Resolve the concrete `voices/<id>` basename to use for synthesis.
+    static func resolveVoiceId(
+        detectedLanguage: String?,
+        languageOverride: Qwen3LanguageOverride,
+        voiceSelection: String
+    ) -> String {
+        let selection = Qwen3BuiltinVoice(rawValue: voiceSelection) ?? .auto
+        if selection != .auto {
+            return selection.rawValue
+        }
+
+        let baseCode: String?
+        switch languageOverride {
+        case .auto:
+            baseCode = detectedLanguage?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .components(separatedBy: "-")
+                .first
+        case .english: baseCode = english.rawValue
+        case .german: baseCode = german.rawValue
+        case .spanish: baseCode = spanish.rawValue
+        case .french: baseCode = french.rawValue
+        case .italian: baseCode = italian.rawValue
+        case .chinese, .japanese, .korean, .russian, .portuguese:
+            baseCode = nil
+        }
+
+        if let baseCode, languageSampleIDs.contains(baseCode) {
+            return baseCode
+        }
+        return defaultVoice.rawValue
     }
 }
 
@@ -65,8 +121,8 @@ enum Qwen3LanguageOverride: String, CaseIterable, Identifiable {
 /// Qwen3-TTS: starts `qwen3/server.py` and streams PCM16 from `POST /v1/audio/speech`.
 final class Qwen3Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
 
-    /// Maps to HTTP `voice` → `qwen3/voices/<id>.wav` (+ `.txt`).
-    var voiceName: String = Qwen3BuiltinVoice.defaultVoice.rawValue
+    /// Settings voice selection. `auto` routes to a language sample; otherwise forces that clip.
+    var voiceName: String = Qwen3BuiltinVoice.auto.rawValue
 
     /// Settings language override. `auto` uses `speak(language:)` detection; otherwise forces that Qwen lang_code.
     var languageOverride: String = Qwen3LanguageOverride.auto.rawValue
@@ -89,6 +145,13 @@ final class Qwen3Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
             guard let self else { return }
             do {
                 try self.ensureServerRunning()
+                let override = Qwen3LanguageOverride.normalized(self.languageOverride)
+                self.pendingLanguage = self.resolveSynthesisLanguage(detected: speakLanguage)
+                self.pendingVoice = Qwen3BuiltinVoice.resolveVoiceId(
+                    detectedLanguage: speakLanguage,
+                    languageOverride: override,
+                    voiceSelection: self.voiceName
+                )
                 try self.prepareVoiceProfileIfNeeded()
                 self.nextChunkIndex = 0
                 self.networkQueue.sync { [weak self] in
@@ -97,8 +160,10 @@ final class Qwen3Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
                 let chunks = Utils.chunkText(text: text, maxLength: 240, maxWords: nil)
                 self.chunkQueue = chunks
                 self.activeRequestCount = 0
-                self.pendingLanguage = self.resolveSynthesisLanguage(detected: speakLanguage)
-                print("[Qwen3] Split text into \(chunks.count) chunks (lang=\(self.pendingLanguage ?? "nil"))")
+                print(
+                    "[Qwen3] Split text into \(chunks.count) chunks "
+                        + "(lang=\(self.pendingLanguage ?? "nil"), voice=\(self.pendingVoice))"
+                )
                 self.processNextChunk()
             } catch {
                 print("[Qwen3] Failed to start server: \(error.localizedDescription)")
@@ -222,6 +287,8 @@ final class Qwen3Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
     private var taskIdToChunkIndex: [Int: Int] = [:]
     private var lastPreparedVoice: String?
     private var pendingLanguage: String?
+    /// Concrete `voices/<id>` used for the current speak session (never `"auto"`).
+    private var pendingVoice: String = Qwen3BuiltinVoice.defaultVoice.rawValue
 
     override init() {
         super.init()
@@ -457,14 +524,14 @@ final class Qwen3Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
 
     /// Warms the server-side voice profile (reference clip paths) before chunk synthesis.
     private func prepareVoiceProfileIfNeeded() throws {
-        if lastPreparedVoice == voiceName {
+        if lastPreparedVoice == pendingVoice {
             return
         }
-        try prepareVoiceProfile()
-        lastPreparedVoice = voiceName
+        try prepareVoiceProfile(voice: pendingVoice)
+        lastPreparedVoice = pendingVoice
     }
 
-    private func prepareVoiceProfile() throws {
+    private func prepareVoiceProfile(voice: String) throws {
         guard let url = URL(string: "/v1/voice/prepare", relativeTo: serverURL) else {
             throw Qwen3Error.serverStartFailed
         }
@@ -472,7 +539,7 @@ final class Qwen3Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["voice": voiceName])
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["voice": voice])
         request.timeoutInterval = 300
 
         let semaphore = DispatchSemaphore(value: 0)
@@ -528,7 +595,7 @@ final class Qwen3Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
         var payload: [String: Any] = [
             "model": qwen3ModelID,
             "input": text,
-            "voice": voiceName,
+            "voice": pendingVoice,
             "response_format": "pcm",
             "stream": true,
             "release_memory": releaseMemory,

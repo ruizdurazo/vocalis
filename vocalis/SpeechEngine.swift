@@ -12,7 +12,7 @@ enum TTSEngineType: String, CaseIterable, Identifiable {
         #if arch(arm64)
         return [.native, .omnivoice, .supertonic, .qwen3]
         #else
-        return [.native, .omnivoice, .supertonic]
+        return [.native, .omnivoice, .supertonic, .qwen3]
         #endif
     }
 

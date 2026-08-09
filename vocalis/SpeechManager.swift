@@ -99,11 +99,11 @@ class SpeechManager: ObservableObject {
 
     // MARK: - Qwen3 engine settings
 
-    @Published var qwen3VoiceName: String = Qwen3BuiltinVoice.defaultVoice.rawValue {
+    @Published var qwen3VoiceName: String = Qwen3BuiltinVoice.auto.rawValue {
         didSet {
             let allowed = Set(Qwen3BuiltinVoice.allCases.map(\.rawValue))
             if !allowed.contains(qwen3VoiceName) {
-                qwen3VoiceName = Qwen3BuiltinVoice.defaultVoice.rawValue
+                qwen3VoiceName = Qwen3BuiltinVoice.auto.rawValue
                 return
             }
             qwen3Engine.voiceName = qwen3VoiceName
@@ -194,7 +194,7 @@ class SpeechManager: ObservableObject {
            Qwen3BuiltinVoice.allCases.map(\.rawValue).contains(qv) {
             qwen3VoiceName = qv
         } else {
-            qwen3VoiceName = Qwen3BuiltinVoice.defaultVoice.rawValue
+            qwen3VoiceName = Qwen3BuiltinVoice.auto.rawValue
         }
         qwen3Engine.voiceName = qwen3VoiceName
 
