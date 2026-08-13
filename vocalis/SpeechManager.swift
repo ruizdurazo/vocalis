@@ -252,14 +252,10 @@ class SpeechManager: ObservableObject {
             engine = nativeEngine
         case .omnivoice:
             engine = omniVoiceEngine
-            omniVoiceEngine.speed = speechRate
         case .supertonic:
             engine = supertonicEngine
-            supertonicEngine.speed = speechRate
         case .qwen3:
             engine = qwen3Engine
-            qwen3Engine.voiceName = qwen3VoiceName
-            qwen3Engine.languageOverride = qwen3LanguageOverride
         }
     }
 
@@ -267,28 +263,23 @@ class SpeechManager: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        let beforeSanitize =
-            (currentEngineType == .omnivoice || currentEngineType == .supertonic
-                || currentEngineType == .qwen3)
-            ? Utils.omniVoiceNormalizeMarkdownForSpeech(
-                Utils.omniVoicePauseMarkersForNewlines(trimmed)
-            )
-            : trimmed
+        let beforeSanitize: String
+        switch currentEngineType {
+        case .omnivoice, .qwen3, .supertonic:
+            beforeSanitize = Utils.prepareTextForLocalEngines(trimmed)
+        case .native:
+            beforeSanitize = trimmed
+        }
         let sanitized = Utils.sanitizeForSpeech(beforeSanitize)
         guard !sanitized.isEmpty else { return }
 
-        let processedText = pronunciationManager.process(text: sanitized)
+        let engineText = currentEngineType == .supertonic
+            ? Utils.sanitizeForSupertonic(sanitized)
+            : sanitized
+        guard !engineText.isEmpty else { return }
+
+        let processedText = pronunciationManager.process(text: engineText)
         let detectedLanguage = Utils.detectLanguage(text: processedText)
-        if currentEngineType == .omnivoice {
-            omniVoiceEngine.speed = speechRate
-        }
-        if currentEngineType == .supertonic {
-            supertonicEngine.speed = speechRate
-        }
-        if currentEngineType == .qwen3 {
-            qwen3Engine.voiceName = qwen3VoiceName
-            qwen3Engine.languageOverride = qwen3LanguageOverride
-        }
 
         engine.speak(text: processedText, language: detectedLanguage)
     }
@@ -325,7 +316,9 @@ class SpeechManager: ObservableObject {
         do {
             let data = try JSONEncoder().encode(preferredNativeVoiceIdentifierByLanguageCode)
             UserDefaults.standard.set(data, forKey: Self.nativePreferredVoicesByLanguageDefaultsKey)
-        } catch {}
+        } catch {
+            print("Failed to persist native preferred voices: \(error)")
+        }
     }
 
     private static func loadPreferredNativeVoices() -> [String: String] {

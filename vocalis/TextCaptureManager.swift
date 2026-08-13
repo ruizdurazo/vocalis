@@ -25,27 +25,35 @@ class TextCaptureManager {
         var focusedApp: CFTypeRef?
         let appError = AXUIElementCopyAttributeValue(systemWideElement, kAXFocusedApplicationAttribute as CFString, &focusedApp)
         
-        guard appError == .success, let focusedAppElement = focusedApp else {
-            // print("Error getting focused app: \(appError.rawValue)")
+        guard appError == .success else {
+            return nil
+        }
+        guard let focusedAppElement = axUIElement(from: focusedApp) else {
             return nil
         }
 
         var focusedElement: CFTypeRef?
-        let elemError = AXUIElementCopyAttributeValue(focusedAppElement as! AXUIElement, kAXFocusedUIElementAttribute as CFString, &focusedElement)
-        
-        guard elemError == .success, let focusedUIElement = focusedElement else {
+        let elemError = AXUIElementCopyAttributeValue(focusedAppElement, kAXFocusedUIElementAttribute as CFString, &focusedElement)
+
+        guard elemError == .success, let focusedUIElement = axUIElement(from: focusedElement) else {
             // print("Error getting focused element: \(elemError.rawValue)")
             return nil
         }
 
         var selectedTextValue: CFTypeRef?
-        let textError = AXUIElementCopyAttributeValue(focusedUIElement as! AXUIElement, kAXSelectedTextAttribute as CFString, &selectedTextValue)
+        let textError = AXUIElementCopyAttributeValue(focusedUIElement, kAXSelectedTextAttribute as CFString, &selectedTextValue)
         
         if textError == .success, let text = selectedTextValue as? String {
             return text
         }
         
         return nil
+    }
+    
+    private func axUIElement(from value: CFTypeRef?) -> AXUIElement? {
+        guard let value else { return nil }
+        guard CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return unsafeBitCast(value, to: AXUIElement.self)
     }
     
     private func getClipboardSelectedText() -> String? {

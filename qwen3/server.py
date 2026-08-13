@@ -6,19 +6,26 @@ Wraps MLX-Audio's Qwen3-TTS Base model (voice clone) with a Vocalis-friendly API
   GET  /health
   POST /v1/voice/prepare
   POST /v1/audio/speech  (OpenAI-compatible subset)
+
+MLX GPU streams are thread-local. All model load + generate work runs on a single
+dedicated worker so interrupt/restart cannot hop threads or overlap generate().
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import gc
 import io
 import sys
+import threading
 import time
 import wave
+from collections.abc import AsyncIterator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Iterator, Literal
+from typing import Any, Literal
 
 import numpy as np
 from fastapi import FastAPI, HTTPException
@@ -53,6 +60,22 @@ tts_model = None
 _sample_rate = SAMPLE_RATE
 # Resolved (wav_path, ref_text) per voice.
 _voice_profile_cache: dict[str, tuple[Path, str]] = {}
+
+# One worker: MLX streams stay on a single thread; generate() never overlaps.
+_mlx_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qwen3-mlx")
+_generation_lock = threading.Lock()
+_active_cancel_event: threading.Event | None = None
+
+
+def begin_generation() -> threading.Event:
+    """Start a new synthesis generation; cancel any in-flight one at next chunk."""
+    global _active_cancel_event
+    with _generation_lock:
+        if _active_cancel_event is not None:
+            _active_cancel_event.set()
+        cancel_event = threading.Event()
+        _active_cancel_event = cancel_event
+        return cancel_event
 
 
 def _patch_mlx_lm_tokenizer_register() -> None:
@@ -94,17 +117,22 @@ def release_mlx_memory() -> None:
     mx.clear_cache()
 
 
-def load_model(model_id: str) -> None:
-    global tts_model, _sample_rate
+def _load_model_on_worker(model_id: str) -> tuple[Any, int]:
+    """Load the model on the dedicated MLX thread (stream affinity)."""
     _patch_mlx_lm_tokenizer_register()
     from mlx_audio.tts.utils import load_model as mlx_load_model
 
     print(f"Loading Qwen3-TTS ({model_id}) via MLX...", file=sys.stderr)
-    tts_model = mlx_load_model(model_id)
-    sr = getattr(tts_model, "sample_rate", None)
-    if sr is not None:
-        _sample_rate = int(sr)
-    print(f"Qwen3-TTS ready (sample_rate={_sample_rate}).", file=sys.stderr)
+    model = mlx_load_model(model_id)
+    sr = getattr(model, "sample_rate", None)
+    sample_rate = int(sr) if sr is not None else SAMPLE_RATE
+    print(f"Qwen3-TTS ready (sample_rate={sample_rate}).", file=sys.stderr)
+    return model, sample_rate
+
+
+def load_model(model_id: str) -> None:
+    global tts_model, _sample_rate
+    tts_model, _sample_rate = _mlx_executor.submit(_load_model_on_worker, model_id).result()
 
 
 def float32_pcm_to_bytes(audio: np.ndarray) -> bytes:
@@ -199,6 +227,7 @@ def synthesize_streaming_with_voice(
     *,
     language: str | None = None,
     streaming_interval: float = DEFAULT_STREAMING_INTERVAL_S,
+    cancel_event: threading.Event | None = None,
 ) -> Iterator[np.ndarray]:
     if tts_model is None:
         raise RuntimeError("Model not loaded")
@@ -213,6 +242,9 @@ def synthesize_streaming_with_voice(
         stream=True,
         streaming_interval=float(streaming_interval),
     ):
+        if cancel_event is not None and cancel_event.is_set():
+            print("[Qwen3] Stream cancelled / superseded", file=sys.stderr)
+            return
         audio = getattr(result, "audio", None)
         if audio is None:
             continue
@@ -221,31 +253,103 @@ def synthesize_streaming_with_voice(
             yield pcm
 
 
-def _iter_speech_pcm_bytes(
+def _produce_speech_pcm_chunks(
     text: str,
     voice_id: str,
     *,
     language: str | None,
     streaming_interval: float,
-    release_memory: bool = True,
-) -> Iterator[bytes]:
-    """Yield int16 PCM bytes; logs time-to-first-byte."""
+    release_memory: bool,
+    cancel_event: threading.Event,
+    loop: asyncio.AbstractEventLoop,
+    queue: asyncio.Queue,
+) -> None:
+    """Run on the MLX worker: push PCM chunks (or error/done) onto an asyncio queue."""
     ttfb_logged = False
     started = time.perf_counter()
     try:
+        if cancel_event.is_set():
+            return
         for pcm_chunk in synthesize_streaming_with_voice(
             text,
             voice_id,
             language=language,
             streaming_interval=streaming_interval,
+            cancel_event=cancel_event,
         ):
+            if cancel_event.is_set():
+                print("[Qwen3] Stream cancelled / superseded", file=sys.stderr)
+                break
             if not ttfb_logged:
                 print(
                     f"[Qwen3] Stream TTFB: {time.perf_counter() - started:.3f}s",
                     file=sys.stderr,
                 )
                 ttfb_logged = True
-            yield float32_pcm_to_bytes(pcm_chunk)
+            item: tuple[str, Any] = ("chunk", float32_pcm_to_bytes(pcm_chunk))
+            asyncio.run_coroutine_threadsafe(queue.put(item), loop).result()
+    except Exception as exc:
+        asyncio.run_coroutine_threadsafe(queue.put(("error", exc)), loop).result()
+    finally:
+        if release_memory:
+            release_mlx_memory()
+        asyncio.run_coroutine_threadsafe(queue.put(("done", None)), loop).result()
+
+
+async def _stream_speech_pcm_bytes(
+    text: str,
+    voice_id: str,
+    *,
+    language: str | None,
+    streaming_interval: float,
+    release_memory: bool = True,
+) -> AsyncIterator[bytes]:
+    """Async PCM stream backed by the dedicated MLX worker (no Starlette threadpool hops)."""
+    cancel_event = begin_generation()
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue(maxsize=8)
+    future = _mlx_executor.submit(
+        _produce_speech_pcm_chunks,
+        text,
+        voice_id,
+        language=language,
+        streaming_interval=streaming_interval,
+        release_memory=release_memory,
+        cancel_event=cancel_event,
+        loop=loop,
+        queue=queue,
+    )
+    try:
+        while True:
+            kind, payload = await queue.get()
+            if kind == "done":
+                break
+            if kind == "error":
+                raise payload
+            yield payload
+    except (asyncio.CancelledError, GeneratorExit):
+        cancel_event.set()
+        raise
+    finally:
+        cancel_event.set()
+        try:
+            await asyncio.wrap_future(future)
+        except Exception as exc:
+            print(f"[Qwen3] MLX worker cleanup: {exc}", file=sys.stderr)
+
+
+def _run_nonstream_synthesis(
+    text: str,
+    voice_id: str,
+    *,
+    language: str | None,
+    release_memory: bool,
+    cancel_event: threading.Event,
+):
+    try:
+        if cancel_event.is_set():
+            raise RuntimeError("Synthesis cancelled")
+        return synthesize_with_voice(text, voice_id, language=language)
     finally:
         if release_memory:
             release_mlx_memory()
@@ -268,7 +372,10 @@ class SpeechRequest(BaseModel):
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    yield
+    try:
+        yield
+    finally:
+        _mlx_executor.shutdown(wait=False, cancel_futures=True)
 
 
 app = FastAPI(title="Vocalis Qwen3-TTS", lifespan=lifespan)
@@ -299,7 +406,7 @@ def prepare_voice(body: PrepareVoiceRequest):
 
 
 @app.post("/v1/audio/speech")
-def speech(body: SpeechRequest):
+async def speech(body: SpeechRequest):
     if tts_model is None:
         raise HTTPException(status_code=503, detail="Model not loaded")
 
@@ -322,7 +429,7 @@ def speech(body: SpeechRequest):
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
         return StreamingResponse(
-            _iter_speech_pcm_bytes(
+            _stream_speech_pcm_bytes(
                 text,
                 voice_id,
                 language=body.language,
@@ -336,15 +443,21 @@ def speech(body: SpeechRequest):
             },
         )
 
-    result = None
+    cancel_event = begin_generation()
     try:
-        result = synthesize_with_voice(text, voice_id, language=body.language)
+        result = await asyncio.get_running_loop().run_in_executor(
+            _mlx_executor,
+            lambda: _run_nonstream_synthesis(
+                text,
+                voice_id,
+                language=body.language,
+                release_memory=body.release_memory,
+                cancel_event=cancel_event,
+            ),
+        )
     except Exception as exc:
         print(f"Synthesis error: {exc}", file=sys.stderr)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
-    finally:
-        if body.release_memory:
-            release_mlx_memory()
 
     if result is None:
         raise HTTPException(status_code=500, detail="Empty generation result")

@@ -93,7 +93,7 @@ If there is **no selection**, triggering **Speak** again **stops** playback when
 `**SpeechManager`\*\* runs a short pipeline before any engine speaks:
 
 1. **Trim** whitespace.
-2. For **OmniVoice**, **Supertonic**, and **Qwen3**, **Markdown / newline** helpers (`Utils.omniVoicePauseMarkersForNewlines`, `Utils.omniVoiceNormalizeMarkdownForSpeech`) run on the trimmed text before sanitize.
+2. For **OmniVoice**, **Supertonic**, and **Qwen3**, `Utils.prepareTextForLocalEngines` (newline pauses + Markdown strip) runs on the trimmed text before sanitize.
 3. **Sanitize** with `**Utils.sanitizeForSpeech`\*\* (strip HTML-like tags and comments, decode common entities, normalize whitespace) so pasted markup does not get read aloud literally.
 4. **Pronunciation** substitutions from `**PronunciationManager**`.
 5. **Language hint** via `**NLLanguageRecognizer`** (`Utils.detectLanguage`) for the native engine, as a hint for OmniVoice unless you set a language override, and mapped to Supertonic language codes (or `na`) unless you set **Language override\*\* in Supertonic settings.

@@ -6,7 +6,6 @@
 //
 
 import AVFoundation
-import Darwin
 import Foundation
 
 /// Built-in voice styles (Supertonic 3): M1–M5, F1–F5.
@@ -160,31 +159,23 @@ final class SupertonicEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
     /// Maps to HTTP `steps` → server `total_steps` (quality). Typical range 8…16.
     var steps: Int = 12
 
-    private(set) var isSpeaking: Bool = false
+    var isSpeaking: Bool { pcmPlayer.isSpeaking }
 
     func speak(text: String, language: String?) {
-        stop()
-
-        audioQueue.async { [weak self] in
-            guard let self else { return }
-            self.isSpeaking = true
-            self.shouldInterruptNextBuffer = true
-            self.sessionId = UUID()
-            self.pendingBuffers = 0
-        }
+        pcmPlayer.stopPlayback()
 
         serverQueue.async { [weak self] in
             guard let self else { return }
+            self.synthesisCoordinator.clearSchedulingState()
+            self.networkQueue.sync {
+                self.synthesisCoordinator.cancelAllTasks()
+                self.orderedPCM.purge()
+            }
             do {
                 try self.ensureServerRunning()
-                self.nextChunkIndex = 0
-                self.networkQueue.sync { [weak self] in
-                    self?.purgeStaging()
-                }
-                let prepared = Utils.sanitizeForSupertonic(text)
-                let chunks = Utils.chunkText(text: prepared, maxLength: 280, maxWords: nil)
-                self.chunkQueue = chunks
-                self.activeRequestCount = 0
+                self.activeUtteranceSession = self.pcmPlayer.prepareNewUtterance()
+                let chunks = Utils.chunkText(text: text, maxLength: 280, maxWords: nil)
+                self.synthesisCoordinator.prepareForUtterance(chunks: chunks)
                 let override = self.languageOverride.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !override.isEmpty {
                     self.chunkSynthesisLang = SupertonicLanguageMapper.supertonicLang(fromBCP47OrNil: override)
@@ -197,36 +188,20 @@ final class SupertonicEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
                 self.processNextChunk()
             } catch {
                 print("[Supertonic] Failed to start server: \(error.localizedDescription)")
-                self.audioQueue.async {
-                    self.isSpeaking = false
-                }
+                self.pcmPlayer.stopPlayback()
             }
         }
     }
 
     func stop() {
+        pcmPlayer.stopPlayback()
         serverQueue.async { [weak self] in
-            self?.chunkQueue.removeAll()
-            self?.activeRequestCount = 0
-            self?.nextChunkIndex = 0
-        }
-
-        audioQueue.async { [weak self] in
             guard let self else { return }
-            self.sessionId = UUID()
-            self.playerNode?.stop()
-            self.audioEngine?.stop()
-            self.isSpeaking = false
-            self.pendingBuffers = 0
-        }
-
-        networkQueue.async { [weak self] in
-            guard let self else { return }
-            for task in self.currentTasks {
-                task.cancel()
+            self.synthesisCoordinator.clearSchedulingState()
+            self.networkQueue.sync {
+                self.synthesisCoordinator.cancelAllTasks()
+                self.orderedPCM.purge()
             }
-            self.currentTasks.removeAll()
-            self.purgeStaging()
         }
     }
 
@@ -239,36 +214,33 @@ final class SupertonicEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
     func shutdown() {
         serverQueue.sync { [weak self] in
             guard let self else { return }
-            self.chunkQueue.removeAll()
-            self.activeRequestCount = 0
-            self.nextChunkIndex = 0
+            self.synthesisCoordinator.clearSchedulingState()
             self.stopServer()
         }
-
         networkQueue.sync { [weak self] in
             guard let self else { return }
-            for task in self.currentTasks {
-                task.cancel()
-            }
-            self.currentTasks.removeAll()
-            self.purgeStaging()
+            self.synthesisCoordinator.cancelAllTasks()
+            self.orderedPCM.purge()
         }
-
-        audioQueue.sync { [weak self] in
-            guard let self else { return }
-            self.sessionId = UUID()
-            self.playerNode?.stop()
-            self.audioEngine?.stop()
-            self.isSpeaking = false
-            self.pendingBuffers = 0
-        }
+        pcmPlayer.stopPlaybackSynchronously()
     }
 
     // MARK: - Private
 
+    private let logPrefix = "[Supertonic]"
     private let serverQueue = DispatchQueue(label: "vocalis.supertonic.server")
     private let networkQueue = DispatchQueue(label: "vocalis.supertonic.network")
-    private let audioQueue = DispatchQueue(label: "vocalis.supertonic.audio")
+
+    private let pcmPlayer = PCMStreamingPlayer(
+        logPrefix: "[Supertonic]",
+        initialSampleRate: 44_100,
+        queueLabel: "vocalis.supertonic.audio"
+    )
+    private let orderedPCM = OrderedInt16PCMPlayback()
+    private let synthesisCoordinator = ChunkedSynthesisCoordinator(
+        maxConcurrentRequests: 1,
+        logPrefix: "[Supertonic]"
+    )
 
     private var serverProcess: Process?
     private var serverPort: Int = 6060
@@ -280,53 +252,28 @@ final class SupertonicEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
         return URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }()
 
-    private var audioEngine: AVAudioEngine?
-    private var playerNode: AVAudioPlayerNode?
-    private var sampleRate: Double = 44_100
-
-    private var shouldInterruptNextBuffer = false
-
-    private var sessionId = UUID()
-    private var pendingBuffers = 0
-
-    private var chunkQueue: [String] = []
-    private var activeRequestCount = 0
-    /// Server serializes synthesis; keep client concurrency low to limit WAV buffering.
-    private let maxConcurrentRequests = 1
-    private var currentTasks: [URLSessionDataTask] = []
-
-    private var nextChunkIndex = 0
-    private var playbackChunkIndex = 0
-    private var wavStagingByChunk: [Int: Data] = [:]
-    private var synthesisCompleteForChunk: Set<Int> = []
-    private var taskIdToChunkIndex: [Int: Int] = [:]
-    private var responseDataByTask: [Int: Data] = [:]
-
     private var chunkSynthesisLang: String = "na"
+    private var activeUtteranceSession: UUID?
 
     override init() {
         super.init()
-        setupAudio(sampleRate: 44_100)
     }
 
     deinit {
-        LocalPythonServerLifecycle.stop(&serverProcess, logPrefix: "[Supertonic]")
+        LocalPythonServerLifecycle.stop(&serverProcess, logPrefix: logPrefix)
     }
 
     private var serverURL: URL {
         URL(string: "http://127.0.0.1:\(serverPort)")!
     }
 
-    private func purgeStaging() {
-        playbackChunkIndex = 0
-        wavStagingByChunk.removeAll()
-        synthesisCompleteForChunk.removeAll()
-        taskIdToChunkIndex.removeAll()
-        responseDataByTask.removeAll()
+    private var healthURL: URL {
+        serverURL.appendingPathComponent("v1/health")
     }
 
     private func ensureServerRunning() throws {
-        if let process = serverProcess, process.isRunning, isServerHealthy() {
+        if let process = serverProcess, process.isRunning,
+           LocalDevEnvironment.isServerHealthy(healthURL: healthURL) {
             return
         }
 
@@ -336,7 +283,7 @@ final class SupertonicEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
             throw SupertonicError.projectNotFound
         }
 
-        serverPort = findFreePort(startingAt: 6060) ?? 6060
+        serverPort = LocalDevEnvironment.findFreePort(startingAt: 6060) ?? 6060
 
         let projectURL = URL(fileURLWithPath: projectRoot, isDirectory: true)
         let serveArgs = [
@@ -352,10 +299,10 @@ final class SupertonicEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
         if FileManager.default.isExecutableFile(atPath: venvBin) {
             process.executableURL = URL(fileURLWithPath: venvBin)
             process.arguments = serveArgs
-        } else if let uvPath = locateExecutable(named: "uv") {
+        } else if let uvPath = LocalDevEnvironment.locateExecutable(named: "uv") {
             process.executableURL = URL(fileURLWithPath: uvPath)
             process.arguments = ["run", "supertonic"] + serveArgs
-        } else if let global = locateExecutable(named: "supertonic") {
+        } else if let global = LocalDevEnvironment.locateExecutable(named: "supertonic") {
             process.executableURL = URL(fileURLWithPath: global)
             process.arguments = serveArgs
         } else {
@@ -369,68 +316,35 @@ final class SupertonicEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
         process.standardOutput = outPipe
         process.standardError = errPipe
 
-        outPipe.fileHandleForReading.readabilityHandler = { handle in
-            if let line = String(data: handle.availableData, encoding: .utf8), !line.isEmpty {
-                print("[Supertonic Server] \(line.trimmingCharacters(in: .whitespacesAndNewlines))")
-            }
-        }
-        errPipe.fileHandleForReading.readabilityHandler = { handle in
-            if let line = String(data: handle.availableData, encoding: .utf8), !line.isEmpty {
-                print("[Supertonic Server] \(line.trimmingCharacters(in: .whitespacesAndNewlines))")
-            }
-        }
+        LocalDevEnvironment.attachServerLogHandlers(
+            stdout: outPipe,
+            stderr: errPipe,
+            logPrefix: "[Supertonic Server]"
+        )
 
         try process.run()
         serverProcess = process
 
-        print("[Supertonic] Starting server on port \(serverPort)...")
+        print("\(logPrefix) Starting server on port \(serverPort)...")
 
-        let healthy = waitForServerHealthy(timeout: 600.0)
+        let healthy = LocalDevEnvironment.waitForServerHealthy(
+            healthURL: healthURL,
+            timeout: 600.0,
+            isChildProcessRunning: { [weak self] in
+                guard let process = self?.serverProcess else { return false }
+                return process.isRunning
+            }
+        )
         if !healthy {
             stopServer()
             throw SupertonicError.serverStartFailed
         }
 
-        print("[Supertonic] Server is ready!")
+        print("\(logPrefix) Server is ready!")
     }
 
     private func stopServer() {
-        LocalPythonServerLifecycle.stop(&serverProcess, logPrefix: "[Supertonic]")
-    }
-
-    /// Returns true when the server responds HTTP 200 on `/v1/health` (503 while model loads).
-    private func isServerHealthy() -> Bool {
-        let url = serverURL.appendingPathComponent("v1/health")
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 5.0
-
-        let semaphore = DispatchSemaphore(value: 0)
-        var isHealthy = false
-
-        let task = URLSession.shared.dataTask(with: request) { _, response, _ in
-            if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
-                isHealthy = true
-            }
-            semaphore.signal()
-        }
-        task.resume()
-        _ = semaphore.wait(timeout: .now() + 5.0)
-        return isHealthy
-    }
-
-    private func waitForServerHealthy(timeout: TimeInterval) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-
-        while Date() < deadline {
-            if let process = serverProcess, !process.isRunning {
-                return false
-            }
-            if isServerHealthy() {
-                return true
-            }
-            Thread.sleep(forTimeInterval: 0.5)
-        }
-        return false
+        LocalPythonServerLifecycle.stop(&serverProcess, logPrefix: logPrefix)
     }
 
     private func locateSupertonicProjectRoot() -> String? {
@@ -454,85 +368,22 @@ final class SupertonicEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
         return nil
     }
 
-    private func locateExecutable(named name: String) -> String? {
-        let paths = [
-            "/opt/homebrew/bin/\(name)",
-            "/usr/local/bin/\(name)",
-            "/usr/bin/\(name)",
-            NSHomeDirectory() + "/.local/bin/\(name)",
-            NSHomeDirectory() + "/.cargo/bin/\(name)"
-        ]
-
-        for path in paths where FileManager.default.isExecutableFile(atPath: path) {
-            return path
-        }
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/which")
-        process.arguments = [name]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-
-        do {
-            try process.run()
-            process.waitUntilExit()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            if let path = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !path.isEmpty {
-                return path
-            }
-        } catch {}
-
-        return nil
-    }
-
-    private func findFreePort(startingAt start: Int) -> Int? {
-        for port in start..<(start + 100) where isPortFree(port) {
-            return port
-        }
-        return nil
-    }
-
-    private func isPortFree(_ port: Int) -> Bool {
-        let sock = socket(AF_INET, SOCK_STREAM, 0)
-        guard sock >= 0 else { return false }
-        defer { close(sock) }
-
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = in_port_t(UInt16(port)).bigEndian
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-
-        var yes: Int32 = 1
-        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout.size(ofValue: yes)))
-
-        let result = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { ptr in
-                Darwin.bind(sock, ptr, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-
-        return result == 0
-    }
-
     private func processNextChunk() {
-        while activeRequestCount < maxConcurrentRequests, !chunkQueue.isEmpty {
-            let text = chunkQueue.removeFirst()
-            let chunkIndex = nextChunkIndex
-            nextChunkIndex += 1
-            activeRequestCount += 1
-            synthesize(text: text, chunkIndex: chunkIndex)
-        }
-
-        if chunkQueue.isEmpty, activeRequestCount == 0 {
-            finishSpeaking(session: sessionId)
-        }
+        let session = activeUtteranceSession ?? pcmPlayer.sessionId
+        synthesisCoordinator.processNextChunk(
+            startSynthesis: { [weak self] text, chunkIndex in
+                self?.synthesize(text: text, chunkIndex: chunkIndex)
+            },
+            onAllWorkComplete: { [weak self] in
+                self?.pcmPlayer.finishSpeaking(session: session)
+            }
+        )
     }
 
     private func synthesize(text: String, chunkIndex: Int) {
         guard let url = URL(string: "/v1/tts", relativeTo: serverURL) else {
-            print("[Supertonic] Invalid server URL")
-            activeRequestCount -= 1
+            print("\(logPrefix) Invalid server URL")
+            synthesisCoordinator.recordSynthesisStartFailure()
             processNextChunk()
             return
         }
@@ -556,39 +407,45 @@ final class SupertonicEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
         do {
             request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         } catch {
-            print("[Supertonic] Failed to encode request: \(error)")
-            activeRequestCount -= 1
+            print("\(logPrefix) Failed to encode request: \(error)")
+            synthesisCoordinator.recordSynthesisStartFailure()
             processNextChunk()
             return
         }
 
+        let utteranceSession = activeUtteranceSession ?? pcmPlayer.sessionId
         let task = urlSession.dataTask(with: request)
         networkQueue.sync { [weak self] in
             guard let self else { return }
-            self.taskIdToChunkIndex[task.taskIdentifier] = chunkIndex
-            self.responseDataByTask[task.taskIdentifier] = Data()
-            self.currentTasks.append(task)
-            task.resume()
+            self.synthesisCoordinator.registerTask(
+                task,
+                chunkIndex: chunkIndex,
+                utteranceSession: utteranceSession,
+                accumulateResponseBody: true
+            )
         }
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
         guard let http = response as? HTTPURLResponse else {
             completionHandler(.cancel)
             return
         }
 
         if !(200..<300).contains(http.statusCode) {
-            print("[Supertonic] Server returned status code: \(http.statusCode)")
+            print("\(logPrefix) Server returned status code: \(http.statusCode)")
             completionHandler(.cancel)
             return
         }
 
         if let srStr = http.value(forHTTPHeaderField: "X-Sample-Rate"),
            let sr = Double(srStr), sr > 1000 {
-            audioQueue.sync { [weak self] in
-                self?.setupAudio(sampleRate: sr)
-            }
+            pcmPlayer.setupAudioSynchronously(sampleRate: sr)
         }
 
         completionHandler(.allow)
@@ -598,216 +455,45 @@ final class SupertonicEngine: NSObject, SpeechEngine, URLSessionDataDelegate {
         guard !data.isEmpty else { return }
         networkQueue.async { [weak self] in
             guard let self else { return }
-            let tid = dataTask.taskIdentifier
-            self.responseDataByTask[tid, default: Data()].append(data)
+            self.synthesisCoordinator.appendResponseData(taskIdentifier: dataTask.taskIdentifier, data: data)
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let mySession = sessionId
-
         if let error = error {
-            let nsError = error as NSError
-            if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
-                // Expected for stop() or failed chunks.
-            } else {
-                print("[Supertonic] Request failed: \(error)")
-            }
+            synthesisCoordinator.logRequestFailure(error)
         }
 
         networkQueue.async { [weak self] in
             guard let self else { return }
-            let tid = task.taskIdentifier
-            self.currentTasks.removeAll { $0.taskIdentifier == tid }
-
-            let finishedIndex = self.taskIdToChunkIndex.removeValue(forKey: tid)
-            let wavData = self.responseDataByTask.removeValue(forKey: tid) ?? Data()
+            let (finishedIndex, wavData, taskSession) = self.synthesisCoordinator.removeTask(
+                taskIdentifier: task.taskIdentifier
+            )
 
             if let idx = finishedIndex, error == nil, !wavData.isEmpty {
                 if let decoded = SupertonicWAVDecoder.pcm16Mono(from: wavData) {
-                    self.wavStagingByChunk[idx, default: Data()].append(decoded.pcm)
-                    self.audioQueue.sync {
-                        if abs(self.sampleRate - decoded.sampleRate) >= 0.5 {
-                            self.setupAudio(sampleRate: decoded.sampleRate)
-                        }
+                    self.orderedPCM.appendDecodedPCM(chunkIndex: idx, pcm: decoded.pcm)
+                    if abs(self.pcmPlayer.currentSampleRate - decoded.sampleRate) >= 0.5 {
+                        self.pcmPlayer.setupAudioSynchronously(sampleRate: decoded.sampleRate)
                     }
                 } else {
-                    print("[Supertonic] Failed to decode WAV for chunk \(idx) (\(wavData.count) bytes)")
+                    print("\(logPrefix) Failed to decode WAV for chunk \(idx) (\(wavData.count) bytes)")
                 }
             }
 
             if let idx = finishedIndex {
-                self.synthesisCompleteForChunk.insert(idx)
-                self.flushPlaybackHeadIfPossible()
+                self.orderedPCM.markSynthesisComplete(chunkIndex: idx)
+                self.orderedPCM.flushPlaybackHead { pcm in
+                    self.pcmPlayer.playPCMSynchronously(pcm)
+                }
             }
 
             self.serverQueue.async { [weak self] in
                 guard let self else { return }
-                if mySession == self.sessionId {
-                    self.activeRequestCount = max(0, self.activeRequestCount - 1)
-                    self.processNextChunk()
-                }
-            }
-        }
-    }
-
-    /// Plays decoded PCM in strict chunk order (same contract as OmniVoice).
-    private func flushPlaybackHeadIfPossible() {
-        while true {
-            let index = playbackChunkIndex
-            var buf = wavStagingByChunk[index] ?? Data()
-
-            let fullByteLength = (buf.count / 2) * 2
-            if fullByteLength > 0 {
-                let aligned = Data(buf.prefix(fullByteLength))
-                buf.removeFirst(fullByteLength)
-                if buf.isEmpty {
-                    wavStagingByChunk.removeValue(forKey: index)
-                } else {
-                    wavStagingByChunk[index] = buf
-                }
-                audioQueue.sync { [weak self] in
-                    self?.playPCM(aligned)
-                }
-                continue
-            }
-
-            if buf.isEmpty {
-                if synthesisCompleteForChunk.contains(index) {
-                    wavStagingByChunk.removeValue(forKey: index)
-                    playbackChunkIndex += 1
-                    continue
-                }
-                return
-            }
-
-            if synthesisCompleteForChunk.contains(index) {
-                wavStagingByChunk.removeValue(forKey: index)
-                playbackChunkIndex += 1
-                continue
-            }
-
-            wavStagingByChunk[index] = buf
-            return
-        }
-    }
-
-    private func setupAudio(sampleRate: Double) {
-        if audioEngine != nil, playerNode != nil, abs(sampleRate - self.sampleRate) < 0.5 {
-            return
-        }
-
-        self.sampleRate = sampleRate
-
-        audioEngine?.stop()
-        audioEngine = AVAudioEngine()
-        playerNode = AVAudioPlayerNode()
-
-        guard let audioEngine, let playerNode else { return }
-
-        audioEngine.attach(playerNode)
-
-        let format = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: sampleRate,
-            channels: 1,
-            interleaved: false
-        )
-
-        audioEngine.connect(playerNode, to: audioEngine.mainMixerNode, format: format)
-    }
-
-    private func ensureEngineRunning() {
-        prepareAudioEngineForPlayback()
-    }
-
-    private func prepareAudioEngineForPlayback() {
-        if audioEngine == nil || playerNode == nil {
-            setupAudio(sampleRate: sampleRate)
-        }
-        guard let audioEngine else { return }
-        if audioEngine.isRunning { return }
-        do {
-            try audioEngine.start()
-        } catch {
-            print("[Supertonic] Audio engine start failed (\(error)); rebuilding graph")
-            tearDownAudioGraph()
-            setupAudio(sampleRate: sampleRate)
-            try? self.audioEngine?.start()
-        }
-    }
-
-    private func tearDownAudioGraph() {
-        playerNode?.stop()
-        audioEngine?.stop()
-        audioEngine = nil
-        playerNode = nil
-    }
-
-    private func playPCM(_ pcmBytes: Data) {
-        guard let playerNode, audioEngine != nil else { return }
-        let mySession = sessionId
-
-        ensureEngineRunning()
-
-        guard let format = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: sampleRate,
-            channels: 1,
-            interleaved: false
-        ) else { return }
-
-        let frameCount = pcmBytes.count / 2
-        guard frameCount > 0 else { return }
-
-        guard let buffer = AVAudioPCMBuffer(
-            pcmFormat: format,
-            frameCapacity: AVAudioFrameCount(frameCount)
-        ) else { return }
-
-        buffer.frameLength = AVAudioFrameCount(frameCount)
-
-        guard let channels = buffer.int16ChannelData else { return }
-
-        pcmBytes.withUnsafeBytes { srcRaw in
-            guard let srcBase = srcRaw.baseAddress else { return }
-            memcpy(channels[0], srcBase, pcmBytes.count)
-        }
-
-        let options: AVAudioPlayerNodeBufferOptions = shouldInterruptNextBuffer ? .interrupts : []
-        shouldInterruptNextBuffer = false
-        pendingBuffers += 1
-
-        playerNode.scheduleBuffer(buffer, at: nil, options: options) { [weak self] in
-            self?.audioQueue.async {
-                guard let self else { return }
-                guard mySession == self.sessionId else { return }
-                if self.pendingBuffers > 0 {
-                    self.pendingBuffers -= 1
-                }
-            }
-        }
-
-        if !playerNode.isPlaying {
-            playerNode.play()
-        }
-    }
-
-    private func finishSpeaking(session: UUID) {
-        audioQueue.async { [weak self] in
-            guard let self else { return }
-            guard session == self.sessionId else { return }
-
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                guard let self else { return }
-                self.audioQueue.async {
-                    guard session == self.sessionId else { return }
-                    if self.pendingBuffers == 0 {
-                        self.playerNode?.stop()
-                        self.audioEngine?.stop()
-                        self.isSpeaking = false
-                    }
-                }
+                self.synthesisCoordinator.synthesisTaskFinished(
+                    sessionMatches: taskSession == self.pcmPlayer.sessionId,
+                    processNext: { self.processNextChunk() }
+                )
             }
         }
     }

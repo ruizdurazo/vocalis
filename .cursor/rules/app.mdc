@@ -13,6 +13,7 @@ The project is organized into the following files:
 - `App.swift`: The main entry point for the application.
 - `SpeechManager.swift`: The manager for the speech engine.
 - `TextCaptureManager.swift`: The manager for capturing the selected text.
+- `LocalDevEnvironment.swift`, `PCMStreamingPlayer.swift`, `OrderedInt16PCMPlayback.swift`, `ChunkedSynthesisCoordinator.swift`: Shared infrastructure for local HTTP TTS engines (OmniVoice, Supertonic, Qwen3).
 
 ## Engines
 

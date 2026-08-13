@@ -4,10 +4,9 @@ import NaturalLanguage
 import AppKit
 
 struct Utils {
-    /// Replaces line breaks with an ellipsis and space so OmniVoice gets a prosodic break
+    /// Replaces line breaks with an ellipsis and space so local TTS gets a prosodic break
     /// after `sanitizeForSpeech` (which would otherwise collapse newlines into a single space).
-    /// Use only on the OmniVoice path, before `sanitizeForSpeech`.
-    static func omniVoicePauseMarkersForNewlines(_ text: String) -> String {
+    static func localTTSPauseMarkersForNewlines(_ text: String) -> String {
         var s = text.replacingOccurrences(of: "\r\n", with: "\n")
         s = s.replacingOccurrences(of: "\r", with: "\n")
         let pause = "\u{2026} "
@@ -15,11 +14,17 @@ struct Utils {
     }
 
     /// Strips `*` (emphasis / bullets) and replaces `_` (emphasis / identifiers) with a space
-    /// so Markdown is not spoken literally by OmniVoice. Use only on the OmniVoice path, before `sanitizeForSpeech`.
-    static func omniVoiceNormalizeMarkdownForSpeech(_ text: String) -> String {
+    /// so Markdown is not spoken literally by local engines. Use before `sanitizeForSpeech`.
+    static func localTTSStripMarkdownForSpeech(_ text: String) -> String {
         var s = text.replacingOccurrences(of: "*", with: "")
         s = s.replacingOccurrences(of: "_", with: " ")
         return s
+    }
+
+    /// Markdown newline pause + strip for OmniVoice / Qwen3 / Supertonic (before `sanitizeForSpeech`).
+    static func prepareTextForLocalEngines(_ text: String) -> String {
+        let withPauses = localTTSPauseMarkersForNewlines(text)
+        return localTTSStripMarkdownForSpeech(withPauses)
     }
 
     /// Removes / neutralizes characters Supertonic’s model rejects before they hit `validate_text`

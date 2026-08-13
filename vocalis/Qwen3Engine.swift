@@ -6,7 +6,6 @@
 //
 
 import AVFoundation
-import Darwin
 import Foundation
 
 private let qwen3ModelID = "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit"
@@ -127,22 +126,20 @@ final class Qwen3Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
     /// Settings language override. `auto` uses `speak(language:)` detection; otherwise forces that Qwen lang_code.
     var languageOverride: String = Qwen3LanguageOverride.auto.rawValue
 
-    private(set) var isSpeaking: Bool = false
+    var isSpeaking: Bool { pcmPlayer.isSpeaking }
 
     func speak(text: String, language: String?) {
-        stop()
-
-        audioQueue.async { [weak self] in
-            guard let self else { return }
-            self.isSpeaking = true
-            self.shouldInterruptNextBuffer = true
-            self.sessionId = UUID()
-            self.pendingBuffers = 0
-        }
+        // Stop audio immediately; cancel prior network work inside serverQueue before new tasks.
+        pcmPlayer.stopPlayback()
 
         let speakLanguage = language
         serverQueue.async { [weak self] in
             guard let self else { return }
+            self.synthesisCoordinator.clearSchedulingState()
+            self.networkQueue.sync {
+                self.synthesisCoordinator.cancelAllTasks()
+                self.orderedPCM.purge()
+            }
             do {
                 try self.ensureServerRunning()
                 let override = Qwen3LanguageOverride.normalized(self.languageOverride)
@@ -153,13 +150,9 @@ final class Qwen3Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
                     voiceSelection: self.voiceName
                 )
                 try self.prepareVoiceProfileIfNeeded()
-                self.nextChunkIndex = 0
-                self.networkQueue.sync { [weak self] in
-                    self?.purgeStaging()
-                }
+                self.activeUtteranceSession = self.pcmPlayer.prepareNewUtterance()
                 let chunks = Utils.chunkText(text: text, maxLength: 240, maxWords: nil)
-                self.chunkQueue = chunks
-                self.activeRequestCount = 0
+                self.synthesisCoordinator.prepareForUtterance(chunks: chunks)
                 print(
                     "[Qwen3] Split text into \(chunks.count) chunks "
                         + "(lang=\(self.pendingLanguage ?? "nil"), voice=\(self.pendingVoice))"
@@ -167,9 +160,7 @@ final class Qwen3Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
                 self.processNextChunk()
             } catch {
                 print("[Qwen3] Failed to start server: \(error.localizedDescription)")
-                self.audioQueue.async {
-                    self.isSpeaking = false
-                }
+                self.pcmPlayer.stopPlayback()
             }
         }
     }
@@ -189,28 +180,14 @@ final class Qwen3Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
     }
 
     func stop() {
+        pcmPlayer.stopPlayback()
         serverQueue.async { [weak self] in
-            self?.chunkQueue.removeAll()
-            self?.activeRequestCount = 0
-            self?.nextChunkIndex = 0
-        }
-
-        audioQueue.async { [weak self] in
             guard let self else { return }
-            self.sessionId = UUID()
-            self.playerNode?.stop()
-            self.audioEngine?.stop()
-            self.isSpeaking = false
-            self.pendingBuffers = 0
-        }
-
-        networkQueue.async { [weak self] in
-            guard let self else { return }
-            for task in self.currentTasks {
-                task.cancel()
+            self.synthesisCoordinator.clearSchedulingState()
+            self.networkQueue.sync {
+                self.synthesisCoordinator.cancelAllTasks()
+                self.orderedPCM.purge()
             }
-            self.currentTasks.removeAll()
-            self.purgeStaging()
         }
     }
 
@@ -224,37 +201,34 @@ final class Qwen3Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
     func shutdown() {
         serverQueue.sync { [weak self] in
             guard let self else { return }
-            self.chunkQueue.removeAll()
-            self.activeRequestCount = 0
-            self.nextChunkIndex = 0
+            self.synthesisCoordinator.clearSchedulingState()
             self.lastPreparedVoice = nil
             self.stopServer()
         }
-
         networkQueue.sync { [weak self] in
             guard let self else { return }
-            for task in self.currentTasks {
-                task.cancel()
-            }
-            self.currentTasks.removeAll()
-            self.purgeStaging()
+            self.synthesisCoordinator.cancelAllTasks()
+            self.orderedPCM.purge()
         }
-
-        audioQueue.sync { [weak self] in
-            guard let self else { return }
-            self.sessionId = UUID()
-            self.playerNode?.stop()
-            self.audioEngine?.stop()
-            self.isSpeaking = false
-            self.pendingBuffers = 0
-        }
+        pcmPlayer.stopPlaybackSynchronously()
     }
 
     // MARK: - Private
 
+    private let logPrefix = "[Qwen3]"
     private let serverQueue = DispatchQueue(label: "vocalis.qwen3.server")
     private let networkQueue = DispatchQueue(label: "vocalis.qwen3.network")
-    private let audioQueue = DispatchQueue(label: "vocalis.qwen3.audio")
+
+    private let pcmPlayer = PCMStreamingPlayer(
+        logPrefix: "[Qwen3]",
+        initialSampleRate: qwen3SampleRate,
+        queueLabel: "vocalis.qwen3.audio"
+    )
+    private let orderedPCM = OrderedInt16PCMPlayback()
+    private let synthesisCoordinator = ChunkedSynthesisCoordinator(
+        maxConcurrentRequests: 1,
+        logPrefix: "[Qwen3]"
+    )
 
     private var serverProcess: Process?
     private var serverPort: Int = 8080
@@ -266,48 +240,27 @@ final class Qwen3Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
         return URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }()
 
-    private var audioEngine: AVAudioEngine?
-    private var playerNode: AVAudioPlayerNode?
-    private var sampleRate: Double = qwen3SampleRate
-
-    private var shouldInterruptNextBuffer = false
-
-    private var sessionId = UUID()
-    private var pendingBuffers = 0
-
-    private var chunkQueue: [String] = []
-    private var activeRequestCount = 0
-    private let maxConcurrentRequests = 1
-    private var currentTasks: [URLSessionDataTask] = []
-
-    private var nextChunkIndex = 0
-    private var playbackChunkIndex = 0
-    private var pcmStagingByChunk: [Int: Data] = [:]
-    private var synthesisCompleteForChunk: Set<Int> = []
-    private var taskIdToChunkIndex: [Int: Int] = [:]
     private var lastPreparedVoice: String?
     private var pendingLanguage: String?
     /// Concrete `voices/<id>` used for the current speak session (never `"auto"`).
     private var pendingVoice: String = Qwen3BuiltinVoice.defaultVoice.rawValue
+    /// Session id for the in-flight utterance (set when synthesis starts).
+    private var activeUtteranceSession: UUID?
 
     override init() {
         super.init()
-        setupAudio(sampleRate: qwen3SampleRate)
     }
 
     deinit {
-        LocalPythonServerLifecycle.stop(&serverProcess, logPrefix: "[Qwen3]")
+        LocalPythonServerLifecycle.stop(&serverProcess, logPrefix: logPrefix)
     }
 
     private var serverURL: URL {
         URL(string: "http://127.0.0.1:\(serverPort)")!
     }
 
-    private func purgeStaging() {
-        playbackChunkIndex = 0
-        pcmStagingByChunk.removeAll()
-        synthesisCompleteForChunk.removeAll()
-        taskIdToChunkIndex.removeAll()
+    private var healthURL: URL {
+        serverURL.appendingPathComponent("health")
     }
 
     private func ensureServerRunning() throws {
@@ -315,7 +268,8 @@ final class Qwen3Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
         throw Qwen3Error.unsupportedPlatform
         #endif
 
-        if let process = serverProcess, process.isRunning, isServerHealthy() {
+        if let process = serverProcess, process.isRunning,
+           LocalDevEnvironment.isServerHealthy(healthURL: healthURL) {
             return
         }
 
@@ -330,7 +284,7 @@ final class Qwen3Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
             throw Qwen3Error.scriptNotFound
         }
 
-        serverPort = findFreePort(startingAt: 8080) ?? 8080
+        serverPort = LocalDevEnvironment.findFreePort(startingAt: 8080) ?? 8080
 
         let serveArgs = [
             "--host", "127.0.0.1",
@@ -341,10 +295,10 @@ final class Qwen3Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
         if let pythonPath = LocalPythonServerLifecycle.locateProjectPython(in: projectRoot) {
             process.executableURL = URL(fileURLWithPath: pythonPath)
             process.arguments = [scriptPath] + serveArgs
-        } else if let uvPath = locateExecutable(named: "uv") {
+        } else if let uvPath = LocalDevEnvironment.locateExecutable(named: "uv") {
             process.executableURL = URL(fileURLWithPath: uvPath)
             process.arguments = ["run", scriptPath] + serveArgs
-        } else if let pythonPath = locateExecutable(named: "python3") {
+        } else if let pythonPath = LocalDevEnvironment.locateExecutable(named: "python3") {
             process.executableURL = URL(fileURLWithPath: pythonPath)
             process.arguments = [scriptPath] + serveArgs
         } else {
@@ -359,68 +313,35 @@ final class Qwen3Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
         process.standardOutput = outPipe
         process.standardError = errPipe
 
-        outPipe.fileHandleForReading.readabilityHandler = { handle in
-            if let line = String(data: handle.availableData, encoding: .utf8), !line.isEmpty {
-                print("[Qwen3 Server] \(line.trimmingCharacters(in: .whitespacesAndNewlines))")
-            }
-        }
-        errPipe.fileHandleForReading.readabilityHandler = { handle in
-            if let line = String(data: handle.availableData, encoding: .utf8), !line.isEmpty {
-                print("[Qwen3 Server] \(line.trimmingCharacters(in: .whitespacesAndNewlines))")
-            }
-        }
+        LocalDevEnvironment.attachServerLogHandlers(
+            stdout: outPipe,
+            stderr: errPipe,
+            logPrefix: "[Qwen3 Server]"
+        )
 
         try process.run()
         serverProcess = process
 
-        print("[Qwen3] Starting server on port \(serverPort)...")
+        print("\(logPrefix) Starting server on port \(serverPort)...")
 
-        let healthy = waitForServerHealthy(timeout: 600.0)
+        let healthy = LocalDevEnvironment.waitForServerHealthy(
+            healthURL: healthURL,
+            timeout: 600.0,
+            isChildProcessRunning: { [weak self] in
+                guard let process = self?.serverProcess else { return false }
+                return process.isRunning
+            }
+        )
         if !healthy {
             stopServer()
             throw Qwen3Error.serverStartFailed
         }
 
-        print("[Qwen3] Server is ready!")
+        print("\(logPrefix) Server is ready!")
     }
 
     private func stopServer() {
-        LocalPythonServerLifecycle.stop(&serverProcess, logPrefix: "[Qwen3]")
-    }
-
-    /// Returns true when the server responds HTTP 200 on `/health` (503 while model loads).
-    private func isServerHealthy() -> Bool {
-        let url = serverURL.appendingPathComponent("health")
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 5.0
-
-        let semaphore = DispatchSemaphore(value: 0)
-        var isHealthy = false
-
-        let task = URLSession.shared.dataTask(with: request) { _, response, _ in
-            if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
-                isHealthy = true
-            }
-            semaphore.signal()
-        }
-        task.resume()
-        _ = semaphore.wait(timeout: .now() + 5.0)
-        return isHealthy
-    }
-
-    private func waitForServerHealthy(timeout: TimeInterval) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-
-        while Date() < deadline {
-            if let process = serverProcess, !process.isRunning {
-                return false
-            }
-            if isServerHealthy() {
-                return true
-            }
-            Thread.sleep(forTimeInterval: 0.5)
-        }
-        return false
+        LocalPythonServerLifecycle.stop(&serverProcess, logPrefix: logPrefix)
     }
 
     private func locateQwen3ProjectRoot() -> String? {
@@ -461,67 +382,6 @@ final class Qwen3Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
         return nil
     }
 
-    private func locateExecutable(named name: String) -> String? {
-        let paths = [
-            "/opt/homebrew/bin/\(name)",
-            "/usr/local/bin/\(name)",
-            "/usr/bin/\(name)",
-            NSHomeDirectory() + "/.local/bin/\(name)",
-            NSHomeDirectory() + "/.cargo/bin/\(name)"
-        ]
-
-        for path in paths where FileManager.default.isExecutableFile(atPath: path) {
-            return path
-        }
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/which")
-        process.arguments = [name]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-
-        do {
-            try process.run()
-            process.waitUntilExit()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            if let path = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !path.isEmpty {
-                return path
-            }
-        } catch {}
-
-        return nil
-    }
-
-    private func findFreePort(startingAt start: Int) -> Int? {
-        for port in start..<(start + 100) where isPortFree(port) {
-            return port
-        }
-        return nil
-    }
-
-    private func isPortFree(_ port: Int) -> Bool {
-        let sock = socket(AF_INET, SOCK_STREAM, 0)
-        guard sock >= 0 else { return false }
-        defer { close(sock) }
-
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = in_port_t(UInt16(port)).bigEndian
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-
-        var yes: Int32 = 1
-        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout.size(ofValue: yes)))
-
-        let result = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { ptr in
-                Darwin.bind(sock, ptr, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-
-        return result == 0
-    }
-
     /// Warms the server-side voice profile (reference clip paths) before chunk synthesis.
     private func prepareVoiceProfileIfNeeded() throws {
         if lastPreparedVoice == pendingVoice {
@@ -560,30 +420,29 @@ final class Qwen3Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
             throw requestError
         }
         guard (200..<300).contains(statusCode) else {
-            print("[Qwen3] Voice prepare failed with status \(statusCode)")
+            print("\(logPrefix) Voice prepare failed with status \(statusCode)")
             throw Qwen3Error.serverStartFailed
         }
     }
 
     private func processNextChunk() {
-        while activeRequestCount < maxConcurrentRequests, !chunkQueue.isEmpty {
-            let text = chunkQueue.removeFirst()
-            let chunkIndex = nextChunkIndex
-            nextChunkIndex += 1
-            let isLastChunk = chunkQueue.isEmpty
-            activeRequestCount += 1
-            synthesize(text: text, chunkIndex: chunkIndex, releaseMemory: isLastChunk)
-        }
-
-        if chunkQueue.isEmpty, activeRequestCount == 0 {
-            finishSpeaking(session: sessionId)
-        }
+        let session = activeUtteranceSession ?? pcmPlayer.sessionId
+        synthesisCoordinator.processNextChunk(
+            startSynthesis: { [weak self] text, chunkIndex in
+                guard let self else { return }
+                let isLastChunk = self.synthesisCoordinator.chunkQueue.isEmpty
+                self.synthesize(text: text, chunkIndex: chunkIndex, releaseMemory: isLastChunk)
+            },
+            onAllWorkComplete: { [weak self] in
+                self?.pcmPlayer.finishSpeaking(session: session)
+            }
+        )
     }
 
     private func synthesize(text: String, chunkIndex: Int, releaseMemory: Bool) {
         guard let url = URL(string: "/v1/audio/speech", relativeTo: serverURL) else {
-            print("[Qwen3] Invalid server URL")
-            activeRequestCount -= 1
+            print("\(logPrefix) Invalid server URL")
+            synthesisCoordinator.recordSynthesisStartFailure()
             processNextChunk()
             return
         }
@@ -605,38 +464,45 @@ final class Qwen3Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
         do {
             request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         } catch {
-            print("[Qwen3] Failed to encode request: \(error)")
-            activeRequestCount -= 1
+            print("\(logPrefix) Failed to encode request: \(error)")
+            synthesisCoordinator.recordSynthesisStartFailure()
             processNextChunk()
             return
         }
 
+        let utteranceSession = activeUtteranceSession ?? pcmPlayer.sessionId
         let task = urlSession.dataTask(with: request)
         networkQueue.sync { [weak self] in
             guard let self else { return }
-            self.taskIdToChunkIndex[task.taskIdentifier] = chunkIndex
-            self.currentTasks.append(task)
-            task.resume()
+            self.synthesisCoordinator.registerTask(
+                task,
+                chunkIndex: chunkIndex,
+                utteranceSession: utteranceSession,
+                accumulateResponseBody: false
+            )
         }
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
         guard let http = response as? HTTPURLResponse else {
             completionHandler(.cancel)
             return
         }
 
         if !(200..<300).contains(http.statusCode) {
-            print("[Qwen3] Server returned status code: \(http.statusCode)")
+            print("\(logPrefix) Server returned status code: \(http.statusCode)")
             completionHandler(.cancel)
             return
         }
 
         if let srStr = http.value(forHTTPHeaderField: "X-Sample-Rate"),
            let sr = Double(srStr), sr > 1000 {
-            audioQueue.sync { [weak self] in
-                self?.setupAudio(sampleRate: sr)
-            }
+            pcmPlayer.setupAudioSynchronously(sampleRate: sr)
         }
 
         completionHandler(.allow)
@@ -647,204 +513,38 @@ final class Qwen3Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
 
         networkQueue.async { [weak self] in
             guard let self else { return }
-            guard let chunkIndex = self.taskIdToChunkIndex[dataTask.taskIdentifier] else { return }
-            self.ingestPCMChunk(chunkIndex: chunkIndex, data: data)
+            guard let chunkIndex = self.synthesisCoordinator.taskIdToChunkIndex[dataTask.taskIdentifier] else { return }
+            self.orderedPCM.ingestPCM(chunkIndex: chunkIndex, data: data)
+            self.orderedPCM.flushPlaybackHead { pcm in
+                self.pcmPlayer.playPCMSynchronously(pcm)
+            }
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let mySession = sessionId
-
         if let error = error {
-            let nsError = error as NSError
-            if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
-                // Expected for stop() or failed chunks.
-            } else {
-                print("[Qwen3] Request failed: \(error)")
-            }
+            synthesisCoordinator.logRequestFailure(error)
         }
 
         networkQueue.async { [weak self] in
             guard let self else { return }
-            self.currentTasks.removeAll { $0.taskIdentifier == task.taskIdentifier }
-
-            let finishedIndex = self.taskIdToChunkIndex.removeValue(forKey: task.taskIdentifier)
+            let (finishedIndex, _, taskSession) = self.synthesisCoordinator.removeTask(
+                taskIdentifier: task.taskIdentifier
+            )
             if let idx = finishedIndex {
-                self.synthesisCompleteForChunk.insert(idx)
-                self.flushPlaybackHeadIfPossible()
+                self.orderedPCM.markSynthesisComplete(chunkIndex: idx)
+                self.orderedPCM.flushPlaybackHead { pcm in
+                    self.pcmPlayer.playPCMSynchronously(pcm)
+                }
             }
 
             self.serverQueue.async { [weak self] in
                 guard let self else { return }
-                if mySession == self.sessionId {
-                    self.activeRequestCount = max(0, self.activeRequestCount - 1)
-                    self.processNextChunk()
-                }
-            }
-        }
-    }
-
-    private func ingestPCMChunk(chunkIndex: Int, data: Data) {
-        pcmStagingByChunk[chunkIndex, default: Data()].append(data)
-        flushPlaybackHeadIfPossible()
-    }
-
-    private func flushPlaybackHeadIfPossible() {
-        while true {
-            let index = playbackChunkIndex
-            var buf = pcmStagingByChunk[index] ?? Data()
-
-            let fullByteLength = (buf.count / 2) * 2
-            if fullByteLength > 0 {
-                let aligned = Data(buf.prefix(fullByteLength))
-                buf.removeFirst(fullByteLength)
-                if buf.isEmpty {
-                    pcmStagingByChunk.removeValue(forKey: index)
-                } else {
-                    pcmStagingByChunk[index] = buf
-                }
-                audioQueue.sync { [weak self] in
-                    self?.playPCM(aligned)
-                }
-                continue
-            }
-
-            if buf.isEmpty {
-                if synthesisCompleteForChunk.contains(index) {
-                    pcmStagingByChunk.removeValue(forKey: index)
-                    playbackChunkIndex += 1
-                    continue
-                }
-                return
-            }
-
-            if synthesisCompleteForChunk.contains(index) {
-                pcmStagingByChunk.removeValue(forKey: index)
-                playbackChunkIndex += 1
-                continue
-            }
-
-            pcmStagingByChunk[index] = buf
-            return
-        }
-    }
-
-    private func setupAudio(sampleRate: Double) {
-        if audioEngine != nil, playerNode != nil, abs(sampleRate - self.sampleRate) < 0.5 {
-            return
-        }
-
-        self.sampleRate = sampleRate
-
-        audioEngine?.stop()
-        audioEngine = AVAudioEngine()
-        playerNode = AVAudioPlayerNode()
-
-        guard let audioEngine, let playerNode else { return }
-
-        audioEngine.attach(playerNode)
-
-        let format = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: sampleRate,
-            channels: 1,
-            interleaved: false
-        )
-
-        audioEngine.connect(playerNode, to: audioEngine.mainMixerNode, format: format)
-    }
-
-    private func ensureEngineRunning() {
-        prepareAudioEngineForPlayback()
-    }
-
-    private func prepareAudioEngineForPlayback() {
-        if audioEngine == nil || playerNode == nil {
-            setupAudio(sampleRate: sampleRate)
-        }
-        guard let audioEngine else { return }
-        if audioEngine.isRunning { return }
-        do {
-            try audioEngine.start()
-        } catch {
-            print("[Qwen3] Audio engine start failed (\(error)); rebuilding graph")
-            tearDownAudioGraph()
-            setupAudio(sampleRate: sampleRate)
-            try? self.audioEngine?.start()
-        }
-    }
-
-    private func tearDownAudioGraph() {
-        playerNode?.stop()
-        audioEngine?.stop()
-        audioEngine = nil
-        playerNode = nil
-    }
-
-    private func playPCM(_ pcmBytes: Data) {
-        guard let playerNode, audioEngine != nil else { return }
-        let mySession = sessionId
-
-        ensureEngineRunning()
-
-        guard let format = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: sampleRate,
-            channels: 1,
-            interleaved: false
-        ) else { return }
-
-        let frameCount = pcmBytes.count / 2
-        guard frameCount > 0 else { return }
-
-        guard let buffer = AVAudioPCMBuffer(
-            pcmFormat: format,
-            frameCapacity: AVAudioFrameCount(frameCount)
-        ) else { return }
-
-        buffer.frameLength = AVAudioFrameCount(frameCount)
-
-        guard let channels = buffer.int16ChannelData else { return }
-
-        pcmBytes.withUnsafeBytes { srcRaw in
-            guard let srcBase = srcRaw.baseAddress else { return }
-            memcpy(channels[0], srcBase, pcmBytes.count)
-        }
-
-        let options: AVAudioPlayerNodeBufferOptions = shouldInterruptNextBuffer ? .interrupts : []
-        shouldInterruptNextBuffer = false
-        pendingBuffers += 1
-
-        playerNode.scheduleBuffer(buffer, at: nil, options: options) { [weak self] in
-            self?.audioQueue.async {
-                guard let self else { return }
-                guard mySession == self.sessionId else { return }
-                if self.pendingBuffers > 0 {
-                    self.pendingBuffers -= 1
-                }
-            }
-        }
-
-        if !playerNode.isPlaying {
-            playerNode.play()
-        }
-    }
-
-    private func finishSpeaking(session: UUID) {
-        audioQueue.async { [weak self] in
-            guard let self else { return }
-            guard session == self.sessionId else { return }
-
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                guard let self else { return }
-                self.audioQueue.async {
-                    guard session == self.sessionId else { return }
-                    if self.pendingBuffers == 0 {
-                        self.playerNode?.stop()
-                        self.audioEngine?.stop()
-                        self.isSpeaking = false
-                    }
-                }
+                let sessionMatches = taskSession == self.pcmPlayer.sessionId
+                self.synthesisCoordinator.synthesisTaskFinished(
+                    sessionMatches: sessionMatches,
+                    processNext: { self.processNextChunk() }
+                )
             }
         }
     }
