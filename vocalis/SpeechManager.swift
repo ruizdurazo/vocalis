@@ -263,18 +263,21 @@ class SpeechManager: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
+        let withoutBlockquotes = Utils.stripLeadingGreaterThan(trimmed)
+        guard !withoutBlockquotes.isEmpty else { return }
+
         let beforeSanitize: String
         switch currentEngineType {
         case .omnivoice, .qwen3, .supertonic:
-            beforeSanitize = Utils.prepareTextForLocalEngines(trimmed)
+            beforeSanitize = Utils.prepareTextForLocalEngines(withoutBlockquotes)
         case .native:
-            beforeSanitize = trimmed
+            beforeSanitize = withoutBlockquotes
         }
-        let sanitized = Utils.sanitizeForSpeech(beforeSanitize)
+        let sanitized = Utils.stripLeadingGreaterThanPrefix(Utils.sanitizeForSpeech(beforeSanitize))
         guard !sanitized.isEmpty else { return }
 
         let engineText = currentEngineType == .supertonic
-            ? Utils.sanitizeForSupertonic(sanitized)
+            ? Utils.stripLeadingGreaterThanPrefix(Utils.sanitizeForSupertonic(sanitized))
             : sanitized
         guard !engineText.isEmpty else { return }
 

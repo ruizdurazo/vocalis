@@ -27,6 +27,30 @@ struct Utils {
         return localTTSStripMarkdownForSpeech(withPauses)
     }
 
+    /// Removes a leading `>` from each line (Markdown blockquote) so TTS does not speak "greater than".
+    static func stripLeadingGreaterThan(_ text: String) -> String {
+        var s = text.replacingOccurrences(of: "\r\n", with: "\n")
+        s = s.replacingOccurrences(of: "\r", with: "\n")
+        s = s
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { stripLeadingGreaterThanPrefix(String($0)) }
+            .joined(separator: "\n")
+        return stripLeadingGreaterThanPrefix(s)
+    }
+
+    /// If `text` starts with `>`, removes consecutive leading `>` markers and one following space.
+    static func stripLeadingGreaterThanPrefix(_ text: String) -> String {
+        var rest = String(text.drop(while: { $0 == " " || $0 == "\t" }))
+        guard rest.hasPrefix(">") else { return text }
+        while rest.hasPrefix(">") {
+            rest.removeFirst()
+        }
+        if rest.hasPrefix(" ") || rest.hasPrefix("\t") {
+            rest.removeFirst()
+        }
+        return rest
+    }
+
     /// Removes / neutralizes characters Supertonic’s model rejects before they hit `validate_text`
     /// (unicode indexer). Common in pasted rich text:
     /// - **U+FFFC** OBJECT REPLACEMENT CHARACTER — embed placeholder (Word, PDF, browsers).
@@ -326,7 +350,7 @@ struct Utils {
         }
         
         flushCurrent()
-        return chunks
+        return chunks.map { stripLeadingGreaterThanPrefix($0) }.filter { !$0.isEmpty }
     }
 
     /// Packs whitespace-separated tokens into segments of at most `maxLength` characters.
