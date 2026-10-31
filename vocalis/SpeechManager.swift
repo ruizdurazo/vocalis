@@ -5,13 +5,10 @@ import AVFoundation
 class SpeechManager: ObservableObject {
     private static let nativePreferredVoicesByLanguageDefaultsKey = "nativePreferredVoicesByLanguage"
     private static let speechRateDefaultsKey = "speechRate"
-    private static let omniVoiceNumStepDefaultsKey = "omniVoiceNumStep"
     private static let ttsEngineTypeDefaultsKey = "ttsEngineType"
-    private static let supertonicVoiceDefaultsKey = "supertonicVoice"
-    private static let supertonicStepsDefaultsKey = "supertonicSteps"
-    private static let supertonicLanguageOverrideDefaultsKey = "supertonicLanguageOverride"
     private static let qwen3VoiceDefaultsKey = "qwen3Voice"
     private static let qwen3LanguageOverrideDefaultsKey = "qwen3LanguageOverride"
+    private static let audio8VoiceDefaultsKey = "audio8Voice"
 
     @Published var currentEngineType: TTSEngineType = .native {
         didSet {
@@ -45,55 +42,7 @@ class SpeechManager: ObservableObject {
         didSet {
             let nativeRate = min(1.0, max(0.0, speechRate * 0.5))
             nativeEngine.speechRate = nativeRate
-            omniVoiceEngine.speed = speechRate
-            supertonicEngine.speed = speechRate
             UserDefaults.standard.set(speechRate, forKey: Self.speechRateDefaultsKey)
-        }
-    }
-
-    /// Diffusion `num_step` for OmniVoice; must be one of `OmniVoiceDiffusionStepsPreset`.
-    @Published var omniVoiceNumStep: Int = OmniVoiceDiffusionStepsPreset.low.rawValue {
-        didSet {
-            let normalized = OmniVoiceDiffusionStepsPreset.normalizedStepCount(omniVoiceNumStep)
-            if normalized != omniVoiceNumStep {
-                omniVoiceNumStep = normalized
-                return
-            }
-            omniVoiceEngine.numStep = normalized
-            UserDefaults.standard.set(normalized, forKey: Self.omniVoiceNumStepDefaultsKey)
-        }
-    }
-
-    // MARK: - Supertonic engine settings
-
-    @Published var supertonicVoiceName: String = SupertonicBuiltinVoice.m1.rawValue {
-        didSet {
-            let allowed = Set(SupertonicBuiltinVoice.allCases.map(\.rawValue))
-            if !allowed.contains(supertonicVoiceName) {
-                supertonicVoiceName = SupertonicBuiltinVoice.m1.rawValue
-                return
-            }
-            supertonicEngine.voiceName = supertonicVoiceName
-            UserDefaults.standard.set(supertonicVoiceName, forKey: Self.supertonicVoiceDefaultsKey)
-        }
-    }
-
-    @Published var supertonicSteps: Int = SupertonicStepsPreset.s12.rawValue {
-        didSet {
-            let normalized = SupertonicStepsPreset.normalized(supertonicSteps)
-            if normalized != supertonicSteps {
-                supertonicSteps = normalized
-                return
-            }
-            supertonicEngine.steps = normalized
-            UserDefaults.standard.set(normalized, forKey: Self.supertonicStepsDefaultsKey)
-        }
-    }
-
-    @Published var supertonicLanguageOverride: String = "" {
-        didSet {
-            supertonicEngine.languageOverride = supertonicLanguageOverride
-            UserDefaults.standard.set(supertonicLanguageOverride, forKey: Self.supertonicLanguageOverrideDefaultsKey)
         }
     }
 
@@ -123,6 +72,20 @@ class SpeechManager: ObservableObject {
         }
     }
 
+    // MARK: - Audio8 engine settings
+
+    @Published var audio8VoiceName: String = Audio8BuiltinVoice.builtin.rawValue {
+        didSet {
+            let allowed = Set(Audio8BuiltinVoice.allCases.map(\.rawValue))
+            if !allowed.contains(audio8VoiceName) {
+                audio8VoiceName = Audio8BuiltinVoice.builtin.rawValue
+                return
+            }
+            audio8Engine.voiceName = audio8VoiceName
+            UserDefaults.standard.set(audio8VoiceName, forKey: Self.audio8VoiceDefaultsKey)
+        }
+    }
+
     // MARK: - Voice Data
 
     struct VoiceGroup: Identifiable {
@@ -141,9 +104,8 @@ class SpeechManager: ObservableObject {
 
     private var engine: SpeechEngine
     private var nativeEngine = NativeSpeechEngine()
-    private var omniVoiceEngine = OmniVoiceEngine()
-    private var supertonicEngine = SupertonicEngine()
     private var qwen3Engine = Qwen3Engine()
+    private var audio8Engine = Audio8Engine()
 
     init() {
         self.engine = nativeEngine
@@ -159,37 +121,6 @@ class SpeechManager: ObservableObject {
         nativeEngine.speechRate = nativeRate
         nativeEngine.preferredVoiceIdentifierByLanguageCode = preferredNativeVoiceIdentifierByLanguageCode
 
-        omniVoiceEngine.speed = speechRate
-        supertonicEngine.speed = speechRate
-
-        if let stored = UserDefaults.standard.object(forKey: Self.omniVoiceNumStepDefaultsKey) as? Int {
-            omniVoiceNumStep = OmniVoiceDiffusionStepsPreset.normalizedStepCount(stored)
-        } else {
-            omniVoiceNumStep = OmniVoiceDiffusionStepsPreset.low.rawValue
-        }
-        omniVoiceEngine.numStep = omniVoiceNumStep
-        UserDefaults.standard.set(omniVoiceNumStep, forKey: Self.omniVoiceNumStepDefaultsKey)
-
-        if let v = UserDefaults.standard.string(forKey: Self.supertonicVoiceDefaultsKey),
-           SupertonicBuiltinVoice.allCases.map(\.rawValue).contains(v) {
-            supertonicVoiceName = v
-        } else {
-            supertonicVoiceName = SupertonicBuiltinVoice.m1.rawValue
-        }
-        supertonicEngine.voiceName = supertonicVoiceName
-
-        if let storedSteps = UserDefaults.standard.object(forKey: Self.supertonicStepsDefaultsKey) as? Int {
-            supertonicSteps = SupertonicStepsPreset.normalized(storedSteps)
-        } else {
-            supertonicSteps = SupertonicStepsPreset.s12.rawValue
-        }
-        supertonicEngine.steps = supertonicSteps
-
-        if let lo = UserDefaults.standard.string(forKey: Self.supertonicLanguageOverrideDefaultsKey) {
-            supertonicLanguageOverride = lo
-        }
-        supertonicEngine.languageOverride = supertonicLanguageOverride
-
         if let qv = UserDefaults.standard.string(forKey: Self.qwen3VoiceDefaultsKey),
            Qwen3BuiltinVoice.allCases.map(\.rawValue).contains(qv) {
             qwen3VoiceName = qv
@@ -204,6 +135,14 @@ class SpeechManager: ObservableObject {
             qwen3LanguageOverride = Qwen3LanguageOverride.auto.rawValue
         }
         qwen3Engine.languageOverride = qwen3LanguageOverride
+
+        if let av = UserDefaults.standard.string(forKey: Self.audio8VoiceDefaultsKey),
+           Audio8BuiltinVoice.allCases.map(\.rawValue).contains(av) {
+            audio8VoiceName = av
+        } else {
+            audio8VoiceName = Audio8BuiltinVoice.builtin.rawValue
+        }
+        audio8Engine.voiceName = audio8VoiceName
 
         if let raw = UserDefaults.standard.string(forKey: Self.ttsEngineTypeDefaultsKey),
            let persisted = TTSEngineType(rawValue: raw),
@@ -250,12 +189,10 @@ class SpeechManager: ObservableObject {
         switch currentEngineType {
         case .native:
             engine = nativeEngine
-        case .omnivoice:
-            engine = omniVoiceEngine
-        case .supertonic:
-            engine = supertonicEngine
         case .qwen3:
             engine = qwen3Engine
+        case .audio8:
+            engine = audio8Engine
         }
     }
 
@@ -268,7 +205,7 @@ class SpeechManager: ObservableObject {
 
         let beforeSanitize: String
         switch currentEngineType {
-        case .omnivoice, .qwen3, .supertonic:
+        case .qwen3, .audio8:
             beforeSanitize = Utils.prepareTextForLocalEngines(withoutBlockquotes)
         case .native:
             beforeSanitize = withoutBlockquotes
@@ -276,12 +213,7 @@ class SpeechManager: ObservableObject {
         let sanitized = Utils.stripLeadingGreaterThanPrefix(Utils.sanitizeForSpeech(beforeSanitize))
         guard !sanitized.isEmpty else { return }
 
-        let engineText = currentEngineType == .supertonic
-            ? Utils.stripLeadingGreaterThanPrefix(Utils.sanitizeForSupertonic(sanitized))
-            : sanitized
-        guard !engineText.isEmpty else { return }
-
-        let processedText = pronunciationManager.process(text: engineText)
+        let processedText = pronunciationManager.process(text: sanitized)
         let detectedLanguage = Utils.detectLanguage(text: processedText)
 
         engine.speak(text: processedText, language: detectedLanguage)
@@ -291,12 +223,11 @@ class SpeechManager: ObservableObject {
         engine.stop()
     }
 
-    /// Stops playback and shuts down any local Python TTS servers (OmniVoice, Supertonic, Qwen3).
+    /// Stops playback and shuts down any local Python TTS servers (Qwen3, Audio8).
     func shutdown() {
         engine.stop()
-        omniVoiceEngine.shutdown()
-        supertonicEngine.shutdown()
         qwen3Engine.shutdown()
+        audio8Engine.shutdown()
     }
 
     func preferredNativeVoiceIdentifier(forBaseLanguageCode languageCode: String) -> String {

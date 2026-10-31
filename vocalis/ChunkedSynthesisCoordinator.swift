@@ -17,7 +17,7 @@ final class ChunkedSynthesisCoordinator {
     private(set) var taskIdToChunkIndex: [Int: Int] = [:]
     /// Utterance `sessionId` captured when each task was started (for stale-completion guards).
     private(set) var taskIdToUtteranceSession: [Int: UUID] = [:]
-    /// Accumulated response bodies keyed by task identifier (e.g. Supertonic WAV).
+    /// Accumulated response bodies keyed by task identifier.
     private(set) var responseDataByTask: [Int: Data] = [:]
 
     init(maxConcurrentRequests: Int, logPrefix: String) {

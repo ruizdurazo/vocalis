@@ -2,7 +2,7 @@
 alwaysApply: true
 ---
 
-Vocalis is a macOS status bar application that allows you to speak selected text using the system's text-to-speech engine, a local OmniVoice server, a local Supertonic 3 server, or a local Qwen3-TTS server.
+Vocalis is a macOS status bar application that allows you to speak selected text using the system's text-to-speech engine, a local Qwen3-TTS server, or a local Audio8-TTS server.
 
 The application is written in Swift and uses the SwiftUI framework.
 
@@ -13,16 +13,15 @@ The project is organized into the following files:
 - `App.swift`: The main entry point for the application.
 - `SpeechManager.swift`: The manager for the speech engine.
 - `TextCaptureManager.swift`: The manager for capturing the selected text.
-- `LocalDevEnvironment.swift`, `PCMStreamingPlayer.swift`, `OrderedInt16PCMPlayback.swift`, `ChunkedSynthesisCoordinator.swift`: Shared infrastructure for local HTTP TTS engines (OmniVoice, Supertonic, Qwen3).
+- `LocalDevEnvironment.swift`, `PCMStreamingPlayer.swift`, `OrderedInt16PCMPlayback.swift`, `ChunkedSynthesisCoordinator.swift`: Shared infrastructure for local HTTP TTS engines (Qwen3, Audio8).
 
 ## Engines
 
-Vocalis supports four TTS engines:
+Vocalis supports three TTS engines:
 
 - `Native`: The system's text-to-speech engine (`AVSpeechSynthesizer`).
-- `OmniVoice`: A local TTS engine using [k2-fsa/OmniVoice](https://github.com/k2-fsa/OmniVoice), driven by a FastAPI server in `omnivoice/server.py` (started via `uv run` from the app). **CPU is the supported path**; PyTorch MPS is experimental and often crashes during synthesis on Apple Silicon.
-- `Supertonic 3`: A local ONNX TTS engine using [Supertone/supertonic-3](https://huggingface.co/Supertone/supertonic-3), driven by `supertonic serve` from the `supertonic/` Python project (`uv run supertonic serve`, started by the app). **CPU / ONNX Runtime** is the supported path.
 - `Qwen3-TTS`: A local MLX TTS engine using [Qwen3-TTS-12Hz-0.6B-Base](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) via [MLX-Audio](https://github.com/Blaizzy/mlx-audio) (`mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit`), driven by `qwen3/server.py` (`uv run server.py`, started by the app). **Apple Silicon only**; Base model with reference voice cloning. Apache-2.0.
+- `Audio8-TTS`: A local MLX TTS engine using [Audio8-TTS-Realistic-0.6b](https://huggingface.co/Edge0/Audio8-TTS-Realistic-0.6b) via [MLX-Audio](https://github.com/Blaizzy/mlx-audio) (`nativ-community/Audio8-TTS-Realistic-0.6b-8bit`), driven by `audio8/server.py` (`uv run server.py`, started by the app). **Apple Silicon only**; 44.1 kHz, optional zero-shot voice cloning. Apache-2.0.
 
 ## Text Capture
 

@@ -103,48 +103,6 @@ struct SettingsView: View {
                         }
                         .padding(8)
                     }
-                } else if speechManager.currentEngineType == .omnivoice {
-                    GroupBox("OmniVoice") {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Picker("Diffusion steps", selection: $speechManager.omniVoiceNumStep) {
-                                ForEach(OmniVoiceDiffusionStepsPreset.allCases) { preset in
-                                    Text(preset.menuTitle).tag(preset.rawValue)
-                                }
-                            }
-                            .pickerStyle(.menu)
-                        }
-                        .padding(8)
-                    }
-                } else if speechManager.currentEngineType == .supertonic {
-                    GroupBox("Supertonic 3") {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Picker("Voice", selection: $speechManager.supertonicVoiceName) {
-                                ForEach(SupertonicBuiltinVoice.allCases) { voice in
-                                    Text(voice.menuTitle).tag(voice.rawValue)
-                                }
-                            }
-                            .pickerStyle(.menu)
-
-                            Picker("Quality (steps)", selection: $speechManager.supertonicSteps) {
-                                ForEach(SupertonicStepsPreset.allCases) { preset in
-                                    Text(preset.menuTitle).tag(preset.rawValue)
-                                }
-                            }
-                            .pickerStyle(.menu)
-
-                            LabeledContent("Language override") {
-                                TextField("e.g. en (empty = auto)", text: $speechManager.supertonicLanguageOverride)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(maxWidth: 220)
-                            }
-
-                            // Text("First run downloads the ONNX model (requires network). CPU inference via `uv run supertonic serve` from the supertonic/ folder.")
-                            //     .font(.caption)
-                            //     .foregroundStyle(.secondary)
-                            //     .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(8)
-                    }
                 } else if speechManager.currentEngineType == .qwen3 {
                     GroupBox("Qwen3-TTS") {
                         VStack(alignment: .leading, spacing: 10) {
@@ -173,6 +131,33 @@ struct SettingsView: View {
                                 .fixedSize(horizontal: false, vertical: true)
 
                             Text("Apache-2.0. Model: Qwen3-TTS-12Hz-0.6B-Base via MLX-Audio.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(8)
+                    }
+                } else if speechManager.currentEngineType == .audio8 {
+                    GroupBox("Audio8-TTS") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Picker("Voice", selection: $speechManager.audio8VoiceName) {
+                                ForEach(Audio8BuiltinVoice.allCases) { voice in
+                                    Text(voice.menuTitle).tag(voice.rawValue)
+                                }
+                            }
+                            .pickerStyle(.menu)
+
+                            Text("Built-in uses the model’s own voice. Auto clones `audio8/voices/<lang>.wav` from the detected language (en/de/es/fr/it), otherwise `default`. Audio8 infers language from the text (23 languages). Speech Speed is not applied.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            Text("Runs locally via `uv run server.py` from audio8/ (Apple Silicon / MLX). First run downloads the 8-bit weights from Hugging Face and can take several minutes.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            Text("Apache-2.0. Model: Audio8-TTS-Realistic-0.6B via MLX-Audio.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)

@@ -1,3 +1,3 @@
 {
-    "python.defaultInterpreterPath": "${workspaceFolder}/omnivoice/.venv/bin/python"
+    "python.defaultInterpreterPath": "${workspaceFolder}/qwen3/.venv/bin/python"
 }

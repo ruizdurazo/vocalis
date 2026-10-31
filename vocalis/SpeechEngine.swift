@@ -4,15 +4,14 @@ import Darwin
 
 enum TTSEngineType: String, CaseIterable, Identifiable {
     case native = "Native (macOS)"
-    case omnivoice = "OmniVoice (Local)"
-    case supertonic = "Supertonic 3 (Local)"
     case qwen3 = "Qwen3-TTS (Local)"
+    case audio8 = "Audio8-TTS (Local)"
 
     static var enabledCases: [TTSEngineType] {
         #if arch(arm64)
-        return [.native, .omnivoice, .supertonic, .qwen3]
+        return [.native, .qwen3, .audio8]
         #else
-        return [.native, .omnivoice, .supertonic]
+        return [.native]
         #endif
     }
 

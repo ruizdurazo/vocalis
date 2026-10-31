@@ -560,7 +560,7 @@ enum Qwen3Error: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .unsupportedPlatform:
-            return "Qwen3-TTS requires Apple Silicon (MLX). Use Native, OmniVoice, or Supertonic on this Mac."
+            return "Qwen3-TTS requires Apple Silicon (MLX). Use the native macOS voice on this Mac."
         case .projectNotFound:
             return "Qwen3 project not found. Ensure qwen3/pyproject.toml exists and run `uv sync` in qwen3/."
         case .scriptNotFound:

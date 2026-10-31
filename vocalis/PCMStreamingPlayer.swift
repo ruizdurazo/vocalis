@@ -155,20 +155,30 @@ final class PCMStreamingPlayer {
 
     func finishSpeaking(session: UUID) {
         audioQueue.async { [weak self] in
-            guard let self else { return }
-            guard session == self.sessionId else { return }
+            self?.finishSpeakingWhenDrained(session: session)
+        }
+    }
 
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                guard let self else { return }
-                self.audioQueue.async {
-                    guard session == self.sessionId else { return }
-                    if self.pendingBuffers == 0 {
-                        self.playerNode?.stop()
-                        self.audioEngine?.stop()
-                        self.isSpeaking = false
-                    }
-                }
+    /// Waits until scheduled buffers have played. A single check misses engines that
+    /// hand over one long PCM buffer (Audio8) after synthesis has already returned.
+    private func finishSpeakingWhenDrained(session: UUID) {
+        guard session == sessionId else { return }
+        if pendingBuffers > 0 {
+            audioQueue.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                self?.finishSpeakingWhenDrained(session: session)
             }
+            return
+        }
+
+        audioQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self, session == self.sessionId else { return }
+            if self.pendingBuffers > 0 {
+                self.finishSpeakingWhenDrained(session: session)
+                return
+            }
+            self.playerNode?.stop()
+            self.audioEngine?.stop()
+            self.isSpeaking = false
         }
     }
 

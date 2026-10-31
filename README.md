@@ -2,15 +2,14 @@
 
 Vocalis is a macOS menu bar app that reads aloud the text you have selected.
 
-You can use the built-in **macOS** voice, a local **[OmniVoice](https://github.com/k2-fsa/OmniVoice)** server (PyTorch), a local **[Supertonic 3](https://huggingface.co/Supertone/supertonic-3)** server (ONNX via the official [`supertonic serve`](https://supertone-inc.github.io/supertonic-py/cli/serve/) CLI), or a local **[Qwen3-TTS](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base)** server (MLX via [MLX-Audio](https://github.com/Blaizzy/mlx-audio)).
+You can use the built-in **macOS** voice, a local **[Qwen3-TTS](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base)** server (MLX via [MLX-Audio](https://github.com/Blaizzy/mlx-audio)), or a local **[Audio8-TTS](https://huggingface.co/Edge0/Audio8-TTS-Realistic-0.6b)** server (MLX via MLX-Audio).
 
 ## Requirements
 
 - **macOS** with Xcode (open `vocalis.xcodeproj` and run the **vocalis** target).
 - **Accessibility** permission so the app can read the focused control’s selection (and, when needed, drive copy). On first launch, macOS should prompt you; you can also enable **Vocalis** under **System Settings → Privacy & Security → Accessibility**.
-- **OmniVoice (optional):** Python **3.11+** and **[uv](https://github.com/astral-sh/uv)** are recommended. The first time the model loads, downloads can take a long time.
-- **Supertonic 3 (optional):** Same Python **3.11+** and **uv**; run `uv sync` in `supertonic/`. The first run downloads ONNX weights from Hugging Face (can take several minutes).
 - **Qwen3-TTS (optional, Apple Silicon):** Python **3.11+** and **uv**; run `uv sync` in `qwen3/`. Requires an M-series Mac (MLX). Uses the 0.6B Base clone model (`mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit`). Apache-2.0.
+- **Audio8-TTS (optional, Apple Silicon):** Python **3.11+** and **uv**; run `uv sync` in `audio8/`. Requires an M-series Mac (MLX). Uses the Realistic 0.6B model (`nativ-community/Audio8-TTS-Realistic-0.6b-8bit`, converted from `Edge0/Audio8-TTS-Realistic-0.6b`). Apache-2.0. 44.1 kHz. The upstream checkpoint expects a CUDA GPU; Vocalis runs the MLX build instead.
 
 ### Swift dependency
 
@@ -21,31 +20,6 @@ The app depends on **[KeyboardShortcuts](https://github.com/sindresorhus/Keyboar
 1. Clone the repository and open `**vocalis.xcodeproj`\*\* in Xcode.
 2. **Build and run** the Vocalis scheme. The app shows a **“V”** item in the menu bar.
 3. Grant **Accessibility** if prompted (see above).
-
-### Using OmniVoice
-
-1. In a terminal, from the repo root:
-
-```bash
- cd omnivoice
- uv sync
-```
-
-2. For **clone** mode, add reference audio under `**omnivoice/voices/`\*\* (e.g. `default.wav` and optionally `default.txt`). The server and Settings UI describe voice IDs relative to those files.
-3. In **Settings → Speech Engine**, choose **OmniVoice (Local)**. When you speak text, the app runs `uv run` on `**omnivoice/server.py`** (or `python3` if `uv` is missing), picks a free port starting at **5055**, waits for `**/health`**, then streams PCM from `**/synthesize**` and plays it with **AVAudioEngine**.
-
-If the server script cannot be found, ensure you run the app from a layout where `**omnivoice/server.py`\*\* exists (typical dev tree next to the Xcode project), or bundle/copy the server as your distribution workflow requires.
-
-### Using Supertonic 3
-
-1. In a terminal, from the repo root:
-   ```bash
-   cd supertonic
-   uv sync
-   ```
-2. In **Settings → Speech Engine**, choose **Supertonic 3 (Local)**. When you speak text, the app runs `**uv run supertonic serve**` from the `**supertonic/`** directory (or `.venv/bin/supertonic` / a `supertonic` on `PATH` if `uv` is missing), binds a free port starting at **6060**, waits until **`GET /v1/health`** returns **200**, then calls **`POST /v1/tts`** for each text chunk. Responses are **WAV (PCM16)** at the model sample rate (typically **44.1 kHz**); Vocalis decodes them and plays with **AVAudioEngine\*\*.
-
-If the `supertonic` project cannot be found, run the app from a dev tree where `**supertonic/pyproject.toml`\*\* sits next to the Xcode project (same resolution rules as OmniVoice), or adjust your distribution bundle to include that folder.
 
 ### Using Qwen3-TTS
 
@@ -60,17 +34,22 @@ The server preloads **`mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit`** at startup
 
 **Voice cloning:** **Default** clones from `qwen3/voices/default.wav` (+ `default.txt` transcript). Replace those files (or add another `qwen3/voices/<id>.wav` + `.txt` and select it once the Settings picker is extended) to change the speaker. Use **Language** in Settings to force Qwen’s `lang_code` (`Auto` uses system language detection). Speech Speed is not applied for this engine yet.
 
-If the `qwen3` project cannot be found, run the app from a dev tree where `**qwen3/pyproject.toml`\*\* sits next to the Xcode project (same resolution rules as OmniVoice and Supertonic).
+If the `qwen3` project cannot be found, run the app from a dev tree where `qwen3/pyproject.toml` sits next to the Xcode project.
 
-> **Note:** `Utils.sanitizeForSpeech` strips angle-bracket markup (including HTML). If you rely on Supertonic **expression tags** (e.g. `<laugh>`), they may be removed before synthesis unless you adjust the pipeline later.
+### Using Audio8-TTS
 
-#### OmniVoice on Apple Silicon (CPU vs MPS)
+1. In a terminal, from the repo root:
+   ```bash
+   cd audio8
+   uv sync
+   ```
+2. In **Settings → Speech Engine**, choose **Audio8-TTS (Local)** (Apple Silicon only). When you speak text, the app runs `uv run server.py` from `audio8/`, binds a free port starting at **8090**, waits until **`GET /health`** returns **200** (after the model finishes loading), then calls **`POST /v1/audio/speech`** with **`response_format: "pcm"`**. Audio is raw **PCM16** (header `X-Sample-Rate`, **44.1 kHz**). Audio8 returns one waveform per request, so Vocalis splits the selection into short chunks and plays them in order with **AVAudioEngine**.
 
-**Use CPU for reliable OmniVoice in Vocalis.** PyTorch’s MPS backend still hits **fatal Metal assertions** during synthesis on many setups (for example `validateComputeFunctionArguments` / `add_dense_scalar_long_long`), which kills the server and shows as “network connection lost” in the app. That can happen even with **float32** and **eager attention**—it is not something Vocalis can patch; it needs fixes in **PyTorch / Apple’s Metal stack** (and possibly OmniVoice) over time.
+The server preloads **`nativ-community/Audio8-TTS-Realistic-0.6b-8bit`** at startup. First launch downloads weights from Hugging Face.
 
-The **Use GPU (Metal / MPS)** option remains **experimental** for people who want to retry after upgrades. If you enable it, `server.py` defaults to float32 on MPS and eager attention; optional **float16** is faster when it does not crash.
+**Voice:** **Built-in** uses the model’s own voice (no reference clip). **Auto** clones from `audio8/voices/<lang>.wav` (those files are the shared `qwen3/voices` clips) for en/de/es/fr/it, otherwise `default`. The reference transcript must match the clip. Language follows the text (23 languages). Speech Speed is not applied for this engine yet.
 
-For **GPU-class latency** with this model family, a **Linux/Windows box with NVIDIA CUDA** (or a remote inference service) is the realistic path—not Apple GPU via current PyTorch MPS for this workload.
+If the `audio8` project cannot be found, run the app from a dev tree where `audio8/pyproject.toml` sits next to the Xcode project.
 
 ## How it works
 
@@ -93,10 +72,10 @@ If there is **no selection**, triggering **Speak** again **stops** playback when
 `**SpeechManager`\*\* runs a short pipeline before any engine speaks:
 
 1. **Trim** whitespace.
-2. For **OmniVoice**, **Supertonic**, and **Qwen3**, `Utils.prepareTextForLocalEngines` (newline pauses + Markdown strip) runs on the trimmed text before sanitize.
+2. For **Qwen3** and **Audio8**, `Utils.prepareTextForLocalEngines` (newline pauses + Markdown strip) runs on the trimmed text before sanitize.
 3. **Sanitize** with `**Utils.sanitizeForSpeech`\*\* (strip HTML-like tags and comments, decode common entities, normalize whitespace) so pasted markup does not get read aloud literally.
 4. **Pronunciation** substitutions from `**PronunciationManager**`.
-5. **Language hint** via `**NLLanguageRecognizer`** (`Utils.detectLanguage`) for the native engine, as a hint for OmniVoice unless you set a language override, and mapped to Supertonic language codes (or `na`) unless you set **Language override\*\* in Supertonic settings.
+5. **Language hint** via `NLLanguageRecognizer` (`Utils.detectLanguage`) for the native engine, for Qwen3’s `lang_code` unless you set a language override, and for Audio8 voice routing.
 
 The active engine implements `**SpeechEngine**`: `speak(text:language:)` and `stop()`.
 
@@ -104,31 +83,29 @@ The active engine implements `**SpeechEngine**`: `speak(text:language:)` and `st
 
 | Engine                   | Role                                                                                                                                                                                           |
 | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Native (macOS)**       | `**AVSpeechSynthesizer`\*\*; full system voices, per-language preferred voices, rate mapping in Settings.                                                                                      |
-| **OmniVoice (Local)**    | FastAPI + PyTorch; modes (auto / voice design / clone), voice ID, optional instruct and reference text, speed, optional diffusion steps. Server lifecycle is owned by `**OmniVoiceEngine`\*\*. |
-| **Supertonic 3 (Local)** | Official `supertonic serve` + ONNX Runtime; preset voices (M1–M5, F1–F5), `lang`, `speed`, `steps`. Server lifecycle is owned by `**SupertonicEngine`\*\*.                                     |
-| **Qwen3-TTS (Local)**    | MLX-Audio + `Qwen3-TTS-12Hz-0.6B-Base` (8-bit); reference voice cloning on Apple Silicon. Server lifecycle is owned by `**Qwen3Engine`\*\*.                                                    |
+| **Native (macOS)**       | `AVSpeechSynthesizer`; full system voices, per-language preferred voices, rate mapping in Settings.                                                                                            |
+| **Qwen3-TTS (Local)**    | MLX-Audio + `Qwen3-TTS-12Hz-0.6B-Base` (8-bit); reference voice cloning on Apple Silicon. Server lifecycle is owned by `Qwen3Engine`.                                                          |
+| **Audio8-TTS (Local)**   | MLX-Audio + `Audio8-TTS-Realistic-0.6B` (8-bit); 44.1 kHz speech with optional voice cloning on Apple Silicon. Server lifecycle is owned by `Audio8Engine`.                                  |
 
-In code, `**TTSEngineType**` defines **Native**, **OmniVoice**, **Supertonic**, and **Qwen3** (Qwen3 is listed only on Apple Silicon).
+In code, `TTSEngineType` defines **Native**, **Qwen3**, and **Audio8** (Qwen3 and Audio8 are listed only on Apple Silicon).
 
 ### Settings
 
-**Settings** (menu bar → **Settings…** or **⌘,**) includes the global shortcut recorder, speech speed, engine choice, engine-specific options (OmniVoice and Supertonic), native voice pickers / per-language preferences, and pronunciation rules where implemented. The selected engine is persisted across launches.
+**Settings** (menu bar → **Settings…** or **⌘,**) includes the global shortcut recorder, speech speed, engine choice, engine-specific options, native voice pickers / per-language preferences, and pronunciation rules. The selected engine is persisted across launches. A previously saved OmniVoice or Supertonic choice falls back to the native voice.
 
 ## Project layout (high level)
 
 | Path                               | Purpose                                                                                                |
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | `vocalis/App.swift`                | App entry, menu bar, hotkey registration, settings window hosting.                                     |
-| `vocalis/SpeechManager.swift`      | Engine selection, pipeline, persistence (engine, rate, native / OmniVoice / Supertonic / Qwen3 prefs). |
+| `vocalis/SpeechManager.swift`      | Engine selection, pipeline, persistence (engine, rate, native / Qwen3 / Audio8 prefs). |
 | `vocalis/TextCaptureManager.swift` | Selection via accessibility + clipboard fallback.                                                      |
 | `vocalis/SpeechEngine.swift`       | `TTSEngineType` and `SpeechEngine` protocol.                                                           |
-| `vocalis/*Engine.swift`            | `NativeSpeechEngine`, `OmniVoiceEngine`, `SupertonicEngine`, `Qwen3Engine`.                            |
+| `vocalis/*Engine.swift`            | `NativeSpeechEngine`, `Qwen3Engine`, `Audio8Engine`.                                                   |
 | `vocalis/SettingsView.swift`       | SwiftUI settings UI.                                                                                   |
-| `omnivoice/`                       | Python project (`pyproject.toml`, `server.py`, `voices/`) for OmniVoice.                               |
-| `supertonic/`                      | Python project (`pyproject.toml`, `uv.lock`) wrapping `supertonic[serve]`.                             |
 | `qwen3/`                           | Python project (`pyproject.toml`, `server.py`, `uv.lock`) for Qwen3-TTS 0.6B Base via MLX-Audio.       |
+| `audio8/`                          | Python project (`pyproject.toml`, `server.py`, `uv.lock`) for Audio8-TTS Realistic 0.6B via MLX-Audio. `voices` links to `qwen3/voices`. |
 
 ---
 
-**Summary:** Build and run from Xcode, grant Accessibility, optionally `uv sync` in `**omnivoice/`**, `**supertonic/`**, `**qwen3/`** for local neural TTS. Select text anywhere, press the shortcut or use the menu, and Vocalis sanitizes and speaks it with your chosen engine.
+**Summary:** Build and run from Xcode, grant Accessibility, optionally `uv sync` in `qwen3/` and `audio8/` for local neural TTS. Select text anywhere, press the shortcut or use the menu, and Vocalis sanitizes and speaks it with your chosen engine.

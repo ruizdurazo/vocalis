@@ -21,7 +21,7 @@ struct Utils {
         return s
     }
 
-    /// Markdown newline pause + strip for OmniVoice / Qwen3 / Supertonic (before `sanitizeForSpeech`).
+    /// Markdown newline pause + strip for Qwen3 / Audio8 (before `sanitizeForSpeech`).
     static func prepareTextForLocalEngines(_ text: String) -> String {
         let withPauses = localTTSPauseMarkersForNewlines(text)
         return localTTSStripMarkdownForSpeech(withPauses)
@@ -49,104 +49,6 @@ struct Utils {
             rest.removeFirst()
         }
         return rest
-    }
-
-    /// Removes / neutralizes characters Supertonic’s model rejects before they hit `validate_text`
-    /// (unicode indexer). Common in pasted rich text:
-    /// - **U+FFFC** OBJECT REPLACEMENT CHARACTER — embed placeholder (Word, PDF, browsers).
-    /// - **U+FFFD** REPLACEMENT CHARACTER — invalid UTF-8 substitute.
-    /// - **U+FEFF** BOM, zero-width / bidi format characters — often invisible but not in the TTS vocabulary.
-    /// - **Emoji presentation** scalars (**U+FE0F**, **U+FE0E**) and **U+20E3** combining enclosing keycap (digit keycap emoji).
-    /// - **Typographic quotes and dashes** (e.g. **U+201E „**) — not in the indexer; mapped to ASCII like
-    ///   Supertonic’s own `_normalize_symbols`, which runs *after* validation on the server.
-    /// - **Non-ASCII symbols** (e.g. **U+25B6 ▶**, emoji, geometric shapes) — replaced with a space;
-    ///   ASCII symbols such as `$` and `+` are kept.
-    static func sanitizeForSupertonic(_ text: String) -> String {
-        var s = applySupertonicTypographicReplacements(text)
-        s = s.replacingOccurrences(of: "\u{FFFC}", with: " ")
-        s = s.replacingOccurrences(of: "\u{FFFD}", with: " ")
-        s = s.replacingOccurrences(of: "\u{FEFF}", with: "")
-
-        var out = String.UnicodeScalarView()
-        out.reserveCapacity(s.unicodeScalars.count)
-        for sc in s.unicodeScalars {
-            switch supertonicScalarAction(sc) {
-            case .keep:
-                out.append(sc)
-            case .drop:
-                continue
-            case .space:
-                out.append(" ")
-            }
-        }
-
-        return String(out)
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private enum SupertonicScalarAction {
-        case keep, drop, space
-    }
-
-    /// Per-scalar policy for Supertonic: drop invisible/format controls, space out symbols the model lacks.
-    private static func supertonicScalarAction(_ sc: Unicode.Scalar) -> SupertonicScalarAction {
-        if isSupertonicStrippedFormatScalar(sc) { return .drop }
-        switch sc.properties.generalCategory {
-        case .control:
-            switch sc.value {
-            case 0x09, 0x0A, 0x0D: return .space
-            default: return .drop
-            }
-        case .surrogate, .unassigned, .privateUse:
-            return .drop
-        case .mathSymbol, .currencySymbol, .modifierSymbol, .otherSymbol:
-            return sc.value > 0x7F ? .space : .keep
-        default:
-            return .keep
-        }
-    }
-
-    /// Maps punctuation Supertonic’s `UnicodeProcessor.validate_text` rejects to ASCII / spaces,
-    /// aligned with `supertonic.core._SYMBOL_REPLACEMENTS` plus common low-9 / guillemet quotes.
-    private static func applySupertonicTypographicReplacements(_ text: String) -> String {
-        var s = text
-        let pairs: [(String, String)] = [
-            ("\u{2013}", "-"), ("\u{2011}", "-"), ("\u{2014}", "-"),
-            ("\u{201C}", "\""), ("\u{201D}", "\""),
-            ("\u{2018}", "'"), ("\u{2019}", "'"),
-            ("\u{201E}", "\""), ("\u{201A}", "'"),
-            ("\u{00AB}", "\""), ("\u{00BB}", "\""),
-            ("\u{2039}", "'"), ("\u{203A}", "'"),
-            ("\u{00B4}", "'"),
-            ("\u{00AF}", " "),
-            ("`", "'"),
-            ("[", " "), ("]", " "), ("|", " "), ("/", " "), ("#", " "),
-            ("\u{2192}", " "), ("\u{2190}", " ")
-        ]
-        for (from, to) in pairs {
-            s = s.replacingOccurrences(of: from, with: to)
-        }
-        return s
-    }
-
-    private static func isSupertonicStrippedFormatScalar(_ sc: Unicode.Scalar) -> Bool {
-        switch sc.value {
-        case 0x00AD: return true // soft hyphen
-        case 0x034F: return true // combining grapheme joiner
-        case 0x061C: return true // arabic letter mark
-        case 0x115F, 0x1160: return true // hangul fillers
-        case 0x17B4, 0x17B5: return true // khmer invisible vowels
-        case 0x180E: return true // mongolian vowel separator
-        case 0x200B...0x200F: return true // ZWSP, ZWNJ, ZWJ, LRM, RLM, etc.
-        case 0x202A...0x202E: return true // bidi embedding / override
-        case 0x2060...0x2064: return true // word joiner, invisible plus, …
-        case 0x2066...0x2069: return true // isolate / pop directional isolate
-        case 0x20E3: return true // combining enclosing keycap (emoji digit keycaps, e.g. 1⃣)
-        case 0xFE0E, 0xFE0F: return true // text / emoji presentation variation selectors (e.g. 1️⃣)
-        case 0xFEFF: return true // BOM (defensive; often already removed)
-        default: return false
-        }
     }
 
     /// Sanitize captured text into plain speech-friendly content.
