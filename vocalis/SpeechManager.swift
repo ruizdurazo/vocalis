@@ -9,6 +9,7 @@ class SpeechManager: ObservableObject {
     private static let qwen3VoiceDefaultsKey = "qwen3Voice"
     private static let qwen3LanguageOverrideDefaultsKey = "qwen3LanguageOverride"
     private static let audio8VoiceDefaultsKey = "audio8Voice"
+    private static let zonos3VoiceDefaultsKey = "zonos3Voice"
 
     @Published var currentEngineType: TTSEngineType = .native {
         didSet {
@@ -42,6 +43,7 @@ class SpeechManager: ObservableObject {
         didSet {
             let nativeRate = min(1.0, max(0.0, speechRate * 0.5))
             nativeEngine.speechRate = nativeRate
+            zonos3Engine.speechRate = speechRate
             UserDefaults.standard.set(speechRate, forKey: Self.speechRateDefaultsKey)
         }
     }
@@ -86,6 +88,20 @@ class SpeechManager: ObservableObject {
         }
     }
 
+    // MARK: - ZONOS3-Mini engine settings
+
+    @Published var zonos3VoiceName: String = Zonos3Voice.autoBuiltin.rawValue {
+        didSet {
+            let allowed = Set(Zonos3Voice.allCases.map(\.rawValue))
+            if !allowed.contains(zonos3VoiceName) {
+                zonos3VoiceName = Zonos3Voice.autoBuiltin.rawValue
+                return
+            }
+            zonos3Engine.voiceName = zonos3VoiceName
+            UserDefaults.standard.set(zonos3VoiceName, forKey: Self.zonos3VoiceDefaultsKey)
+        }
+    }
+
     // MARK: - Voice Data
 
     struct VoiceGroup: Identifiable {
@@ -106,6 +122,7 @@ class SpeechManager: ObservableObject {
     private var nativeEngine = NativeSpeechEngine()
     private var qwen3Engine = Qwen3Engine()
     private var audio8Engine = Audio8Engine()
+    private var zonos3Engine = Zonos3Engine()
 
     init() {
         self.engine = nativeEngine
@@ -120,6 +137,7 @@ class SpeechManager: ObservableObject {
         nativeEngine.selectedVoice = selectedVoice
         nativeEngine.speechRate = nativeRate
         nativeEngine.preferredVoiceIdentifierByLanguageCode = preferredNativeVoiceIdentifierByLanguageCode
+        zonos3Engine.speechRate = speechRate
 
         if let qv = UserDefaults.standard.string(forKey: Self.qwen3VoiceDefaultsKey),
            Qwen3BuiltinVoice.allCases.map(\.rawValue).contains(qv) {
@@ -143,6 +161,14 @@ class SpeechManager: ObservableObject {
             audio8VoiceName = Audio8BuiltinVoice.builtin.rawValue
         }
         audio8Engine.voiceName = audio8VoiceName
+
+        if let zv = UserDefaults.standard.string(forKey: Self.zonos3VoiceDefaultsKey),
+           Zonos3Voice.allCases.map(\.rawValue).contains(zv) {
+            zonos3VoiceName = zv
+        } else {
+            zonos3VoiceName = Zonos3Voice.autoBuiltin.rawValue
+        }
+        zonos3Engine.voiceName = zonos3VoiceName
 
         if let raw = UserDefaults.standard.string(forKey: Self.ttsEngineTypeDefaultsKey),
            let persisted = TTSEngineType(rawValue: raw),
@@ -186,6 +212,15 @@ class SpeechManager: ObservableObject {
 
     private func updateEngine() {
         engine.stop()
+        if currentEngineType != .qwen3 {
+            qwen3Engine.discardRunningServer()
+        }
+        if currentEngineType != .audio8 {
+            audio8Engine.discardRunningServer()
+        }
+        if currentEngineType != .zonos3 {
+            zonos3Engine.discardRunningServer()
+        }
         switch currentEngineType {
         case .native:
             engine = nativeEngine
@@ -193,6 +228,8 @@ class SpeechManager: ObservableObject {
             engine = qwen3Engine
         case .audio8:
             engine = audio8Engine
+        case .zonos3:
+            engine = zonos3Engine
         }
     }
 
@@ -205,7 +242,7 @@ class SpeechManager: ObservableObject {
 
         let beforeSanitize: String
         switch currentEngineType {
-        case .qwen3, .audio8:
+        case .qwen3, .audio8, .zonos3:
             beforeSanitize = Utils.prepareTextForLocalEngines(withoutBlockquotes)
         case .native:
             beforeSanitize = withoutBlockquotes
@@ -223,11 +260,12 @@ class SpeechManager: ObservableObject {
         engine.stop()
     }
 
-    /// Stops playback and shuts down any local Python TTS servers (Qwen3, Audio8).
+    /// Stops playback and shuts down any local Python TTS servers (Qwen3, Audio8, ZONOS3-Mini).
     func shutdown() {
         engine.stop()
         qwen3Engine.shutdown()
         audio8Engine.shutdown()
+        zonos3Engine.shutdown()
     }
 
     func preferredNativeVoiceIdentifier(forBaseLanguageCode languageCode: String) -> String {

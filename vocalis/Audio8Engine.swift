@@ -125,6 +125,13 @@ final class Audio8Engine: NSObject, SpeechEngine, URLSessionDataDelegate {
         }
     }
 
+    func discardRunningServer() {
+        serverQueue.async { [weak self] in
+            self?.lastPreparedVoice = nil
+            self?.stopServer()
+        }
+    }
+
     func shutdown() {
         serverQueue.sync { [weak self] in
             guard let self else { return }

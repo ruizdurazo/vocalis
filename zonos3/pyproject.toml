@@ -1,0 +1,14 @@
+[project]
+name = "vocalis-zonos3"
+version = "0.1.0"
+description = "ZONOS3-Mini local server for Vocalis (MLX-Audio, PTQ + keep2)"
+requires-python = ">=3.11"
+dependencies = [
+    "mlx-audio>=0.6.10",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "numpy>=2.0.0",
+]
+
+[tool.uv]
+package = false

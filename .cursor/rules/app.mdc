@@ -2,7 +2,7 @@
 alwaysApply: true
 ---
 
-Vocalis is a macOS status bar application that allows you to speak selected text using the system's text-to-speech engine, a local Qwen3-TTS server, or a local Audio8-TTS server.
+Vocalis is a macOS status bar application that allows you to speak selected text using the system's text-to-speech engine, a local Qwen3-TTS server, a local Audio8-TTS server, or a local ZONOS3-Mini server.
 
 The application is written in Swift and uses the SwiftUI framework.
 
@@ -13,15 +13,16 @@ The project is organized into the following files:
 - `App.swift`: The main entry point for the application.
 - `SpeechManager.swift`: The manager for the speech engine.
 - `TextCaptureManager.swift`: The manager for capturing the selected text.
-- `LocalDevEnvironment.swift`, `PCMStreamingPlayer.swift`, `OrderedInt16PCMPlayback.swift`, `ChunkedSynthesisCoordinator.swift`: Shared infrastructure for local HTTP TTS engines (Qwen3, Audio8).
+- `LocalDevEnvironment.swift`, `PCMStreamingPlayer.swift`, `OrderedInt16PCMPlayback.swift`, `ChunkedSynthesisCoordinator.swift`: Shared infrastructure for local HTTP TTS engines (Qwen3, Audio8, ZONOS3-Mini).
 
 ## Engines
 
-Vocalis supports three TTS engines:
+Vocalis supports four TTS engines:
 
 - `Native`: The system's text-to-speech engine (`AVSpeechSynthesizer`).
 - `Qwen3-TTS`: A local MLX TTS engine using [Qwen3-TTS-12Hz-0.6B-Base](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) via [MLX-Audio](https://github.com/Blaizzy/mlx-audio) (`mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit`), driven by `qwen3/server.py` (`uv run server.py`, started by the app). **Apple Silicon only**; Base model with reference voice cloning. Apache-2.0.
 - `Audio8-TTS`: A local MLX TTS engine using [Audio8-TTS-Realistic-0.6b](https://huggingface.co/Edge0/Audio8-TTS-Realistic-0.6b) via [MLX-Audio](https://github.com/Blaizzy/mlx-audio) (`nativ-community/Audio8-TTS-Realistic-0.6b-8bit`), driven by `audio8/server.py` (`uv run server.py`, started by the app). **Apple Silicon only**; 44.1 kHz, optional zero-shot voice cloning. Apache-2.0.
+- `ZONOS3-Mini`: A local MLX TTS engine using [Zyphra/ZONOS3-Mini](https://huggingface.co/Zyphra/ZONOS3-Mini) via [MLX-Audio](https://github.com/Blaizzy/mlx-audio) (`mlx-community/ZONOS3-Mini`, lean PTQ + `keep2_plain` decoder), driven by `zonos3/server.py` (`uv run server.py`, started by the app with 10-minute idle unload). **Apple Silicon only**; 44.1 kHz streaming, 43 languages, built-in voices and transcript-free voice cloning, speed control. Apache-2.0.
 
 ## Text Capture
 

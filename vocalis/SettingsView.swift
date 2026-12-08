@@ -164,6 +164,33 @@ struct SettingsView: View {
                         }
                         .padding(8)
                     }
+                } else if speechManager.currentEngineType == .zonos3 {
+                    GroupBox("ZONOS3-Mini") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Picker("Voice", selection: $speechManager.zonos3VoiceName) {
+                                ForEach(Zonos3Voice.allCases) { voice in
+                                    Text(voice.menuTitle).tag(voice.rawValue)
+                                }
+                            }
+                            .pickerStyle(.menu)
+
+                            Text("Auto (built-in) picks a native preset voice by detected language with minimal RAM. Clone voices use `zonos3/voices/<lang>.wav` (no transcript required) and unload the speaker encoder once cached. Supports 43 languages, 44.1 kHz streaming, and Speech Speed (0.5×–2.0×).")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            Text("Runs locally via `uv run server.py` from zonos3/ (Apple Silicon / MLX) and unloads automatically after 10 minutes idle. First run downloads the lean PTQ + keep2 weights (~1.4 GB) from Hugging Face.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            Text("Apache-2.0. Model: mlx-community/ZONOS3-Mini via MLX-Audio.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(8)
+                    }
                 }
             }
             

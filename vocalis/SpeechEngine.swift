@@ -6,10 +6,11 @@ enum TTSEngineType: String, CaseIterable, Identifiable {
     case native = "Native (macOS)"
     case qwen3 = "Qwen3-TTS (Local)"
     case audio8 = "Audio8-TTS (Local)"
+    case zonos3 = "ZONOS3-Mini (Local)"
 
     static var enabledCases: [TTSEngineType] {
         #if arch(arm64)
-        return [.native, .qwen3, .audio8]
+        return [.native, .qwen3, .audio8, .zonos3]
         #else
         return [.native]
         #endif
